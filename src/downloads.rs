@@ -7,6 +7,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
+mod batch;
 mod catalog;
 mod engine;
 mod library;
@@ -226,6 +227,7 @@ struct Store {
     db: Connection,
     previews: HashMap<String, Preview>,
     progress: HashMap<String, Progress>,
+    pending: std::collections::VecDeque<(String, String, User)>,
 }
 pub struct Queue {
     socket: String,
@@ -274,6 +276,7 @@ impl Queue {
                 db,
                 previews: HashMap::new(),
                 progress: HashMap::new(),
+                pending: Default::default(),
             }),
             slot: tokio::sync::Semaphore::new(1),
             cursor: Mutex::default(),
@@ -287,16 +290,23 @@ impl Queue {
     fn disk(&self, state: &Store, skip: &str) -> Result<Value> {
         let mut reserved = 0u64;
         let mut sql = state.db.prepare(
-            "SELECT id,plan FROM jobs WHERE state IN ('queued','running','stopping') AND id != ?1",
+            "SELECT id,plan,size FROM jobs WHERE state IN ('queued','running','stopping') AND id != ?1",
         )?;
         let rows = sql.query_map([skip], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u64>(2)?,
+            ))
         })?;
         for row in rows {
-            let (job, raw) = row?;
+            let (job, raw, size) = row?;
             let p: Plan = serde_json::from_str(&raw).map_err(|_| TRANSFER)?;
-            reserved = reserved
-                .saturating_add(needed(&self.base.join(key(&job)?), &p).map_err(|_| TRANSFER)?);
+            reserved = reserved.saturating_add(if p.files.is_empty() {
+                size
+            } else {
+                needed(&self.base.join(key(&job)?), &p).map_err(|_| TRANSFER)?
+            });
         }
         let total = fs2::total_space(&self.base).map_err(|_| TRANSFER)?;
         let free = fs2::available_space(&self.base).map_err(|_| TRANSFER)?;
@@ -305,7 +315,15 @@ impl Queue {
         )
     }
     fn fit(&self, state: &Store, job: &str, p: &Plan) -> Result<()> {
-        let left = needed(&self.base.join(key(job)?), p).map_err(|_| TRANSFER)?;
+        let left = if p.files.is_empty() {
+            state
+                .db
+                .query_row("SELECT size FROM jobs WHERE id=?1", [job], |r| {
+                    r.get::<_, u64>(0)
+                })?
+        } else {
+            needed(&self.base.join(key(job)?), p).map_err(|_| TRANSFER)?
+        };
         let disk = self.disk(state, job)?;
         if left > disk["available"].as_u64().unwrap_or(0)
             || disk["free"].as_u64().unwrap_or(0) <= self.reserve
@@ -389,11 +407,13 @@ pub async fn revoke(s: &Server, uid: &str) -> Result<()> {
         tx.execute("DELETE FROM requesters WHERE uid=?1", [uid])?;
         tx.execute("UPDATE jobs SET state=CASE WHEN state='queued' THEN 'paused' ELSE 'stopping' END WHERE state IN ('queued','running') AND id IN (SELECT job FROM job_owners WHERE uid=?1)",[uid])?;
         tx.commit()?;
+        st.pending.retain(|v| v.2.id != uid);
     }
     Ok(())
 }
 pub fn routes() -> Router<App> {
     Router::new()
+        .route("/api/batch", post(batch::accept))
         .route("/api/jobs", get(list).post(confirm))
         .route("/api/preview", post(preview))
         .route("/api/limits", post(save_limits))
@@ -408,7 +428,7 @@ async fn list(State(s): State<App>, h: HeaderMap) -> Api {
     let mut pending = HashMap::new();
     let response = {
         let state = q.store.lock().await;
-        let mut sql=state.db.prepare("SELECT j.id,j.title,j.size,j.state,j.target,i.file,i.item,i.dev,i.ino FROM jobs j LEFT JOIN imports i ON j.id=i.job WHERE j.state!='archived' AND (?1 OR j.id IN (SELECT job FROM job_owners WHERE uid=?2)) ORDER BY j.rowid DESC")?;
+        let mut sql=state.db.prepare("SELECT j.id,j.title,j.size,j.state,j.target,i.file,i.item,i.dev,i.ino,j.run FROM jobs j LEFT JOIN imports i ON j.id=i.job WHERE j.state!='archived' AND (?1 OR j.id IN (SELECT job FROM job_owners WHERE uid=?2)) ORDER BY j.rowid DESC")?;
         let mut records = sql.query(params![admin, u.id])?;
         let mut rows = Vec::new();
         while let Some(row) = records.next()? {
@@ -441,8 +461,23 @@ async fn list(State(s): State<App>, h: HeaderMap) -> Api {
                     status = "unavailable".to_string();
                 }
             }
-            rows.push(json!({"id":job,"title":title,"size":row.get::<_,u64>(2)?,"state":status,"target":target,"item":media_id,"progress":state.progress.get(&job)}));
+            let run: String = row.get(9)?;
+            let position = if status == "queued" {
+                state
+                    .pending
+                    .iter()
+                    .position(|j| j.0 == job && j.1 == run)
+                    .map(|i| i + 1)
+            } else {
+                None
+            };
+            rows.push(json!({"position":position,"id":job,"title":title,"size":row.get::<_,u64>(2)?,"state":status,"target":target,"item":media_id,"progress":state.progress.get(&job)}));
         }
+        rows.sort_by_key(|j| match j["state"].as_str() {
+            Some("running" | "stopping" | "importing") => 0,
+            Some("queued") => j["position"].as_u64().unwrap_or(u64::MAX - 1),
+            _ => u64::MAX,
+        });
         json!({"disk":q.disk(&state,"")?,"jobs":rows,"limits":Limits::load(&state.db)?})
     };
     if !pending.is_empty() {
@@ -456,15 +491,10 @@ async fn list(State(s): State<App>, h: HeaderMap) -> Api {
 struct Input {
     source: String,
 }
-async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -> Api {
-    let (user, _) = requester(&s, &h).await?;
-    if input.source.starts_with("ia-") || input.source.starts_with("discard:") {
-        return Err(INVALID);
-    }
-    let q = queue(&s)?;
+async fn inspect_source(q: &Queue, source: String) -> Result<Plan> {
     let mut r = q
         .connect(Command {
-            source: input.source,
+            source,
             limits: Limits::default(),
             job: String::new(),
             hash: String::new(),
@@ -477,6 +507,15 @@ async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -
         .map_err(|_| TRANSFER)?
         .map_err(|_| TRANSFER)?;
     p.check().map_err(|_| INVALID)?;
+    Ok(p)
+}
+async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -> Api {
+    let (user, _) = requester(&s, &h).await?;
+    if input.source.starts_with("ia-") || input.source.starts_with("discard:") {
+        return Err(INVALID);
+    }
+    let q = queue(&s)?;
+    let p = inspect_source(q, input.source).await?;
     let mut st = q.store.lock().await;
     st.previews
         .retain(|_, v| v.created.elapsed().as_secs() < 600 && v.owner != user.id);
@@ -502,6 +541,55 @@ struct Confirmation {
     target: String,
     authorized: bool,
 }
+// Browse feeds may omit the year or use an alias. Keep subsequent episodes
+// in the same directory as the first request for this IMDb series.
+fn series_folder(db: &Connection, target: &str, title: &str) -> Result<String> {
+    if target == "Series"
+        && let Some((show, _, _)) = library::series_parts(title)
+        && let Some((_, imdb)) = show.rsplit_once(" [imdbid-")
+    {
+        let marker = format!(" [imdbid-{imdb} S");
+        let mut sql=db.prepare("SELECT title FROM jobs WHERE target='Series' AND instr(title,?1)>0 AND state NOT IN ('removed','discarded') ORDER BY rowid")?;
+        let mut rows = sql.query([marker])?;
+        while let Some(r) = rows.next()? {
+            let saved: String = r.get(0)?;
+            if let Some((prefix, _, _)) = library::series_parts(&saved)
+                && prefix.ends_with(imdb)
+            {
+                let result = format!("{}{}", prefix, &title[show.len()..]);
+                if !valid_name(&result) {
+                    return Err(INVALID);
+                }
+                return Ok(result);
+            }
+        }
+    }
+    Ok(title.to_owned())
+}
+fn check_destination(q: &Queue, db: &Connection, target: &str, title: &str) -> Result<()> {
+    let dest = library::destination(&q.base, target, title).map_err(|_| TRANSFER)?;
+    if let Some((show, season, _)) = library::series_parts(title)
+        && target == "Series"
+    {
+        let pack = format!("{show} S{season}");
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE target='Series' AND (title=?1 OR (?1=?2 AND substr(title,1,length(?1)+1)=?1||'E')) AND state NOT IN ('removed','discarded'))",params![pack,title],|r|r.get::<_,bool>(0))?{
+            return Err(Fault(StatusCode::CONFLICT,"该季已有整季或分集任务，请查看下载记录"));
+        }
+    }
+    if dest.try_exists().map_err(|_|TRANSFER)? || db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE title=?1 AND target=?2 AND (state IN ('queued','running','stopping','review','paused','error','cancelled','imported','importing') OR (state='archived' AND hash!=id)))",params![title,target],|r|r.get::<_,bool>(0))?{
+        return Err(Fault(StatusCode::CONFLICT,"已存在同名目录或任务，请更换名称"));
+    }
+
+    if let Some((_, tag)) = title.rsplit_once(" [imdbid-tt") {
+        let suffix = format!(" [imdbid-tt{tag}");
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE target=?1 AND substr(title,-length(?2))=?2 AND state NOT IN ('discarded','removed') AND hash!=id)",params![target,suffix],|r|r.get::<_,bool>(0))?{return Err(STALE)}
+    }
+    Ok(())
+}
+fn enqueue(st: &mut Store, s: &App, entry: (String, String, User)) {
+    st.pending.push_back(entry);
+    tokio::spawn(execute(s.clone()));
+}
 async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>) -> Api {
     let (u, admin) = requester(&s, &h).await?;
     let q = queue(&s)?;
@@ -517,18 +605,8 @@ async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>
     let p = &prev.plan;
     let job = id();
     let run = id();
-    let dest = library::destination(&q.base, &c.target, &c.title).map_err(|_| TRANSFER)?;
-    if let Some((show, season, _)) = library::series_parts(&c.title)
-        && c.target == "Series"
-    {
-        let pack = format!("{show} S{season}");
-        if st.db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE target='Series' AND (title=?1 OR (?1=?2 AND substr(title,1,length(?1)+1)=?1||'E')) AND state NOT IN ('removed','discarded'))",params![pack,c.title],|r|r.get::<_,bool>(0))?{
-            return Err(Fault(StatusCode::CONFLICT,"该季已有整季或分集任务，请查看下载记录"));
-        }
-    }
-    if dest.try_exists().map_err(|_|TRANSFER)? || st.db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE title=?1 AND target=?2 AND (state IN ('queued','running','stopping','paused','error','cancelled','imported','importing') OR (state='archived' AND hash!=id)))",params![c.title,c.target],|r|r.get::<_,bool>(0))?{
-        return Err(Fault(StatusCode::CONFLICT,"已存在同名目录或任务，请更换名称"));
-    }
+    let title = series_folder(&st.db, &c.target, &c.title)?;
+    check_destination(q, &st.db, &c.target, &title)?;
     q.fit(&st, &job, p)?;
     let raw = serde_json::to_string(p).map_err(|_| TRANSFER)?;
     let hash = p.hash.clone();
@@ -545,7 +623,7 @@ async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>
     }
     let count = tx.execute(
         "INSERT OR IGNORE INTO jobs VALUES(?1,?2,?3,?4,?5,?6,'queued',?7)",
-        params![job, hash, c.title, c.target, total, raw, run],
+        params![job, hash, title, c.target, total, raw, run],
     )?;
     if count == 0 {
         return Err(STALE);
@@ -556,7 +634,7 @@ async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>
     )?;
     tx.commit()?;
     st.previews.remove(&c.preview);
-    tokio::spawn(execute(s.clone(), job.clone(), run, u));
+    enqueue(&mut st, &s, (job.clone(), run, u));
     Ok(Json(json!({"id":job})))
 }
 
@@ -588,6 +666,13 @@ async fn discard(
         )
         .map_err(|_| STALE)?;
     let p: Plan = serde_json::from_str(&raw).map_err(|_| TRANSFER)?;
+    if p.files.is_empty() && !q.base.join(job).try_exists().map_err(|_| TRANSFER)? {
+        st.db.execute(
+            "UPDATE jobs SET state='discarded',hash=id,plan='' WHERE id=?1",
+            [job],
+        )?;
+        return Ok(Json(json!(true)));
+    }
     p.check().map_err(|_| TRANSFER)?;
     let mut r = q
         .connect(Command {
@@ -624,23 +709,26 @@ async fn control(
     let u = s.admin(&h).await?;
     let q = queue(&s)?;
     key(&job)?;
-    let st = q.store.lock().await;
+    let mut st = q.store.lock().await;
     let count=match action.as_str(){
   "forget"=>st.db.execute("UPDATE jobs SET state='archived' WHERE id=?1 AND state IN ('removed','imported','discarded')",[&job])?,
   "pause"=>st.db.execute("UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'paused' ELSE 'stopping' END WHERE id=?1 AND state IN ('running','queued')",[&job])?,
-  "resume"=>{
-   let raw:String=st.db.query_row("SELECT plan FROM jobs WHERE id=?1 AND state IN ('paused','error','cancelled')",[&job],|r|r.get(0)).map_err(|_|STALE)?;
+  "resume"|"approve"=>{
+   let raw:String=st.db.query_row("SELECT plan FROM jobs WHERE id=?1 AND ((?2='resume' AND state IN ('paused','error','cancelled')) OR (?2='approve' AND state='review'))",params![job,action],|r|r.get(0)).map_err(|_|STALE)?;
    let p:Plan=serde_json::from_str(&raw).map_err(|_|TRANSFER)?;
    q.fit(&st,&job,&p)?;
    let run=id();
    let n=st.db.execute("UPDATE jobs SET state='queued',run=?1 WHERE id=?2",params![run,job])?;
-   tokio::spawn(execute(s.clone(),job,run,u));n
+   enqueue(&mut st,&s,(job.clone(),run,u));n
   }
-  "cancel"=>st.db.execute("UPDATE jobs SET state='cancelled' WHERE id=?1 AND state IN ('paused','error','queued')",[&job])?,
+  "cancel"=>st.db.execute("UPDATE jobs SET state='cancelled' WHERE id=?1 AND state IN ('paused','error','review','queued')",[&job])?,
   _=>return Err(INVALID)
  };
     if count != 1 {
         return Err(STALE);
+    }
+    if matches!(action.as_str(), "pause" | "cancel") {
+        st.pending.retain(|v| v.0 != job);
     }
     Ok(Json(json!(true)))
 }
@@ -663,6 +751,11 @@ async fn run_one(q: &Queue, job: &str, run: &str) -> Result<()> {
             .execute("UPDATE jobs SET state='running' WHERE id=?1", [job])?;
         (p, target, title, Limits::load(&state.db)?)
     };
+    let plan = if plan.files.is_empty() {
+        batch::resolve(q, job, run, &plan, &target, &title).await?
+    } else {
+        plan
+    };
     let mut r = q
         .connect(Command {
             source: plan.raw.clone(),
@@ -673,6 +766,8 @@ async fn run_one(q: &Queue, job: &str, run: &str) -> Result<()> {
         })
         .await
         .map_err(|_| TRANSFER)?;
+    let mut last = Instant::now();
+    let mut received = 0;
     loop {
         let p: Progress = tokio::time::timeout(Duration::from_secs(70), recv(&mut r))
             .await
@@ -690,12 +785,22 @@ async fn run_one(q: &Queue, job: &str, run: &str) -> Result<()> {
                 .map_err(|_| TRANSFER)?;
             return Ok(());
         }
+        if p.bytes > received {
+            last = Instant::now();
+            received = p.bytes;
+        }
+        if last.elapsed() > Duration::from_secs(300) {
+            return Err(TRANSFER);
+        }
         st.progress.insert(job.to_owned(), p);
     }
 }
-async fn execute(s: App, job: String, run: String, u: User) {
+async fn execute(s: App) {
     let q = s.jobs.as_ref().unwrap();
     let Ok(_slot) = q.slot.acquire().await else {
+        return;
+    };
+    let Some((job, run, u)) = q.store.lock().await.pending.pop_front() else {
         return;
     };
     let result = run_one(q, &job, &run).await;
