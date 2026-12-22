@@ -49,6 +49,7 @@ jobs:
           docker compose --env-file .env.example -f compose.yaml -f compose.setup.yaml config --quiet
           docker compose --env-file .env.example -f compose.yaml -f compose.clients.yaml config --quiet
           docker compose --env-file .env.example -f compose.yaml -f compose.https.yaml config --quiet
+          docker compose --env-file .env.example -f compose.yaml -f compose.multidevice.yaml config --quiet
           bash -n cinema-release
           python3 ../tests/update.py
   verify:

@@ -57,16 +57,20 @@ class Library(BaseHTTPRequestHandler):
             return self.reply({}, 401)
         if path == "/Users/Me":
             return self.reply(user)
+        if path == "/Sessions":
+            return self.reply([{"NowPlayingItem":{"Id":FILM}}] if playing else [])
+        if path == "/Library/Refresh":
+            return self.reply(b"",204)
         if path == "/Users":
             return self.reply([{**user,"Name":"Family","Secret":"hidden"}])
         if path == "/Genres":
             return self.reply({"Items":[{"Name":"短片"}]})
         source = {"Id": SOURCE, "Protocol": "File", "VideoType": "VideoFile",
-                  "Path": str(root / "library/test.mp4"), "Container": "mp4", "Size": len(video),
+                  "Path": str(root / "library/Movies/Test/test.mp4"), "Container": "mp4", "Size": len(video),
                   "MediaStreams": [{"Type": "Video", "Codec": "h264", "Height": 720},
                                    {"Type": "Subtitle", "IsExternal": True, "Index": 1,
                                     "DisplayTitle": "简体中文", "Codec": "srt",
-                                    "Path": str(root / "library/test.srt")}]}
+                                    "Path": str(root / "library/Movies/Test/test.srt")}]}
         movie = {"Id": FILM, "Type": "Movie", "Name": "日落之后", "ProductionYear": 2026,
                  "CommunityRating": 8.2, "Genres": ["短片", "旅行"],
                  "Overview": "沿着西海岸的公路，去看最后一班渡轮离港。",
@@ -102,6 +106,7 @@ class Library(BaseHTTPRequestHandler):
 
 
 def test(origin, worker):
+    global playing
     cookie = ""
 
     def call(path, data=None, expected=200, method=None, **extra):
@@ -167,6 +172,26 @@ def test(origin, worker):
         call("/api/jobs", {**confirm, "authorized": True}, 409)
         assert json.loads(call("/api/jobs")[0])["jobs"] == []
         assert not any((root / "incoming").iterdir())
+        movie = root / "library/Movies/Test/test.mp4"
+        playing = True
+        call("/api/remove/"+FILM, {}, 409)
+        playing = False
+        def preview_delete():
+            row = json.loads(call("/api/remove/"+FILM,{})[0])
+            assert row["count"] == 2 and row["bytes"] > len(video)
+            return "/api/trash/"+row["id"], {"confirm":row["title"]}
+        endpoint, yes = preview_delete()
+        call(endpoint, {"confirm":"wrong"}, 409)
+        endpoint, yes = preview_delete()
+        call(endpoint, yes)
+        assert not movie.exists() and len(json.loads(call("/api/trash")[0])) == 1
+        call(endpoint + "/restore", yes)
+        assert movie.read_bytes() == video
+        endpoint, yes = preview_delete()
+        call(endpoint, yes)
+        call(endpoint + "/purge", {"confirm":"wrong"}, 409)
+        call(endpoint + "/purge", yes)
+        assert json.loads(call("/api/trash")[0]) == [] and not movie.exists()
     else:
         call("/api/jobs", expected=403)
     call("/api/session", expected=204, method="DELETE")
@@ -191,9 +216,11 @@ if __name__ == "__main__":
     threading.Thread(target=library.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        (root / "library").mkdir()
+        playing = False
+        (root / "library/Movies/Test").mkdir(parents=True)
+        (root / "library/Movies/Test/test.mp4").write_bytes(video)
         (root / "incoming").mkdir()
-        (root / "library/test.srt").write_text("1\n00:00:01,000 --> 00:00:12,000\n字幕测试\n", encoding="utf-8")
+        (root / "library/Movies/Test/test.srt").write_text("1\n00:00:01,000 --> 00:00:12,000\n字幕测试\n", encoding="utf-8")
         config = dict(CINEMA_LISTEN=addr, CINEMA_ORIGIN=origin,
                       CINEMA_JELLYFIN_URL=f"http://127.0.0.1:{library.server_port}")
         child = None

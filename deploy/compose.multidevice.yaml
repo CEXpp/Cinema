@@ -1,0 +1,12 @@
+services:
+  caddy:
+    networks: [frontend, media]
+    ports:
+      - "${CINEMA_BIND_IP:-127.0.0.1}:80:80/tcp"
+      - "${CINEMA_BIND_IP:-127.0.0.1}:8921:8921/tcp"
+    volumes:
+      - type: bind
+        source: ./caddy/Multidevice
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind: {create_host_path: false}

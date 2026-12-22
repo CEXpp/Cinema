@@ -61,7 +61,13 @@ docker compose ps
 docker compose -f compose.yaml -f compose.clients.yaml up -d --wait
 ```
 
+如需同域名自动证书与两个入口，在完成初始化后，将 `compose.multidevice.yaml` 复制为 `compose.override.yaml`，同时保留 `caddy/Multidevice`。TCP 8920 用于网页，8921 提供 Jellyfin 接口。两者共用证书，需持续开放 80。网关剥离发往原生入口的 Cookie，并屏蔽部分运维路径。原生入口仍然提供大部分 Jellyfin API，请使用独立的低权限账号、强密码及网络访问限制，及时升级 Jellyfin。
+
 从 [Jellyfin 客户端目录](https://jellyfin.org/downloads/clients/) 选择兼容设备的应用。服务器地址示例为 `https://play.example.com:8921`。电视需支持相应 Android TV 应用或使用兼容盒子。实际的 HDR、多声道、硬解和音轨能力需按设备验证。使用同一用户可共享 Jellyfin 的续播进度。家庭成员分别使用自己的账号。
+
+## 管理影片
+
+在影片详情选择移除，核对影片和大小后确认。回收站位于同一盘的 `family/.trash`，可从账号设置恢复。永久删除需输入片名，完成后才释放磁盘空间。操作前检查播放会话、文件类型、链接、名称和清单变化。包含多部视频、子目录、共享附属文件或未知文件的文件夹不支持在线移除。请不要同时从宿主机改动正在整理的目录。
 
 ## 点片
 

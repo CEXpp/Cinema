@@ -1,8 +1,37 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { X, UserRound, Tv, ScanLine, LockKeyhole, UsersRound } from 'lucide-vue-next';
-import { api, errorText, type User } from './api';
+import { api, errorText, size, type User } from './api';
 type Member = User & { id: string; disabled: boolean; last?: string };
+type BinEntry = { id: string; title: string; bytes: number; count: number };
+const trashed = ref<BinEntry[]>([]);
+async function bin() {
+  go('bin');
+  trashed.value = await api<BinEntry[]>('trash');
+}
+async function recycle(e: BinEntry, op: 'restore' | 'purge') {
+  if (op === 'purge') {
+    if (
+      !confirm(
+        '将永久删除 ' +
+          e.title +
+          ' 的 ' +
+          e.count +
+          ' 个文件，预计释放 ' +
+          size(e.bytes) +
+          '。无法撤销。',
+      )
+    )
+      return;
+    if (prompt('再次输入完整片名确认永久删除\n' + e.title) !== e.title) {
+      note.value = '已取消删除';
+      return;
+    }
+  }
+  await api('trash/' + e.id + '/' + op, { confirm: e.title });
+  await bin();
+  note.value = op === 'purge' ? '影片已永久删除' : '已恢复，媒体库正在重新扫描';
+}
 const props = defineProps<{ user: User }>();
 const emit = defineEmits<{ close: []; signedout: []; history: [] }>();
 const dialog = ref<HTMLDialogElement>(),
@@ -71,7 +100,17 @@ onMounted(() => dialog.value?.showModal());
   <dialog ref="dialog" class="profile" @close="emit('close')" @click.self="dialog?.close()">
     <article>
       <div class="row">
-        <h2>{{ panel === 'family' ? '家庭成员' : panel === 'password' ? '修改密码' : '我的影院' }}</h2>
+        <h2>
+          {{
+            panel === 'bin'
+              ? '回收站'
+              : panel === 'family'
+                ? '家庭成员'
+                : panel === 'password'
+                  ? '修改密码'
+                  : '我的影院'
+          }}
+        </h2>
         <button aria-label="关闭账号设置" @click="dialog?.close()"><X /></button>
       </div>
       <template v-if="panel === 'main'">
@@ -88,9 +127,24 @@ onMounted(() => dialog.value?.showModal());
           <button class="option" @click="run(family)" :disabled="busy">
             <UsersRound />管理家庭账号
           </button>
+          <button class="option" @click="run(bin)" :disabled="busy"><ScanLine />回收站</button>
           <button class="option" @click="run(scan)" :disabled="busy"><ScanLine />重新扫描片库</button>
         </template>
         <p>播放快捷键　空格 / K 暂停　← → 跳转　F 全屏　M 静音</p>
+      </template>
+      <template v-else-if="panel === 'bin'">
+        <p>移到这里的影片不会自动清理。永久删除后才会释放空间。</p>
+        <p v-if="!busy && !trashed.length">回收站是空的。</p>
+        <div class="member" v-for="e in trashed" :key="e.id">
+          <strong>{{ e.title }}</strong
+          ><small>{{ e.count }} 个文件 · {{ size(e.bytes) }}</small>
+          <div class="row">
+            <button @click="run(() => recycle(e, 'restore'))" :disabled="busy">恢复</button>
+            <button @click="run(() => recycle(e, 'purge'))" :disabled="busy" style="color: #ffad9c">
+              永久删除
+            </button>
+          </div>
+        </div>
       </template>
       <template v-else-if="panel === 'family'">
         <div class="member row" v-for="m in members" :key="m.id">

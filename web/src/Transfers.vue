@@ -25,6 +25,7 @@ const labels: Record<string, string> = {
   paused: '已暂停',
   error: '未完成，请检查空间、文件名和网络后重试',
   cancelled: '已取消，保留已有文件',
+  removed: '影片已永久删除，可重新点片',
   imported: '已入库，等待媒体库扫描',
 };
 const source = ref(''),

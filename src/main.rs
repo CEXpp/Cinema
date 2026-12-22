@@ -25,6 +25,7 @@ use uuid::Uuid;
 mod downloads;
 mod family;
 mod media;
+mod trash;
 
 type App = Arc<Server>;
 type Result<T> = std::result::Result<T, Fault>;
@@ -53,6 +54,8 @@ struct Server {
     attempts: Mutex<Vec<Instant>>,
     media: PathBuf,
     jobs: Option<downloads::Queue>,
+    removals: Mutex<HashMap<String, trash::Ticket>>,
+    recycle: Mutex<()>,
 }
 #[derive(Clone)]
 struct User {
@@ -282,6 +285,7 @@ fn router(state: App) -> Router {
         .route("/api/events/{item}", post(media::report))
         .route("/api/genres", get(media::genres))
         .merge(family::routes())
+        .merge(trash::routes())
         .merge(downloads::routes())
         .fallback(files)
         .layer(DefaultBodyLimit::max(4_000_000))
@@ -330,6 +334,8 @@ async fn main() -> anyhow::Result<()> {
             .trim_end_matches('/')
             .to_owned(),
         attempts: Mutex::default(),
+        removals: Mutex::default(),
+        recycle: Mutex::default(),
         sessions: Mutex::default(),
         media,
         jobs,

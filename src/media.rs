@@ -138,7 +138,7 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
         .collect();
     Ok(Json(json!({"items":list,"total":data["TotalRecordCount"]})))
 }
-async fn item(s: &Server, u: &User, i: &str) -> Result<Value> {
+pub(crate) async fn item(s: &Server, u: &User, i: &str) -> Result<Value> {
     let v = read(
         s.request(u, Method::GET, &format!("/Items/{}", key(i)?))
             .query(&[("UserId", &u.id)]),

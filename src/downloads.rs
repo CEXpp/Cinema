@@ -164,6 +164,10 @@ pub struct Queue {
     slot: tokio::sync::Semaphore,
 }
 impl Queue {
+    pub async fn release_movie(&self, title: &str) -> Result<()> {
+        self.store.lock().await.db.execute("UPDATE jobs SET hash=id,state='removed' WHERE target='Movies' AND title=?1 AND state='imported'",[title])?;
+        Ok(())
+    }
     pub fn open(media: &FsPath) -> anyhow::Result<Option<Self>> {
         let Some(state) = env::var_os("CINEMA_STATE_DIR") else {
             return Ok(None);

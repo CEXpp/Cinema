@@ -181,7 +181,8 @@ onMounted(async () => {
     user.value = await api<User>('session');
     await browse();
   } catch {
-    reset();
+    // The initial session check can finish after autofill or manual input.
+    user.value = undefined;
   } finally {
     waiting.value = false;
   }
@@ -224,6 +225,39 @@ async function play(f: Film) {
   } catch (e) {
     if (modal.value?.open) modalError.value = errorText(e);
     else error.value = errorText(e);
+  } finally {
+    opening.value = false;
+  }
+}
+async function removeMovie(f: Film) {
+  if (opening.value) return;
+  opening.value = true;
+  modalError.value = '';
+  try {
+    const e = await api<{ id: string; title: string; count: number; bytes: number }>(
+      'remove/' + f.id,
+      {},
+    );
+    if (!modal.value?.open || detail.value?.id !== f.id) return;
+    if (
+      !confirm(
+        '移入回收站？\n' +
+          e.title +
+          ' · ' +
+          e.count +
+          ' 个文件，共 ' +
+          size(e.bytes) +
+          '。\n可在账号设置中恢复，永久删除后才会释放空间。',
+      )
+    )
+      return;
+    await api('trash/' + e.id, { confirm: e.title });
+    films.value = films.value.filter((m) => m.id !== f.id);
+    resume.value = resume.value.filter((m) => m.id !== f.id);
+    total.value = Math.max(0, total.value - 1);
+    modal.value?.close();
+  } catch (e) {
+    modalError.value = errorText(e);
   } finally {
     opening.value = false;
   }
@@ -507,6 +541,14 @@ function missing(e: Event) {
           </div>
           <p v-if="detail.cast?.length">主演　{{ detail.cast.join(' · ') }}</p>
           <p v-if="detail.tags?.length">{{ detail.tags.join(' · ') }}</p>
+          <button
+            v-if="user.admin && detail.type === 'Movie'"
+            :disabled="opening"
+            @click="removeMovie(detail)"
+            style="color: #ffb7aa; font-size: 14px"
+          >
+            移入回收站
+          </button>
           <p v-if="modalError" role="alert">{{ modalError }}</p>
           <button class="episode" v-for="e in episodes" :key="e.id" @click="play(e)">
             <Play />{{ title(e) }}<span>{{ clock(e.position) }}</span>
