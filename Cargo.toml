@@ -19,6 +19,7 @@ anyhow = "1"
 librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
 rustix = { version = "1", features = ["fs"] }
 regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 sha1 = "0.10"
 base64 = "0.22"
 

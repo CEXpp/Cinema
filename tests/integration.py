@@ -57,6 +57,13 @@ class Library(BaseHTTPRequestHandler):
             return self.reply({}, 401)
         if path == "/Users/Me":
             return self.reply(user)
+        if path == "/Items/RemoteSearch/Movie":
+            info = body["SearchInfo"]
+            assert info["MetadataLanguage"] == "zh-CN" and info["MetadataCountryCode"] == "CN"
+            assert body["SearchProviderName"] == "TheMovieDb"
+            assert info["ProviderIds"] == {"Imdb":"tt1234567"}
+            return self.reply([{"SearchProviderName":"TheMovieDb", "Name":"星河", "Overview":"测试简介",
+                                "ProductionYear":2025, "ProviderIds":{"Tmdb":"77"}, "Private":"hidden"}])
         if path == "/Sessions":
             return self.reply([{"NowPlayingItem":{"Id":FILM}}] if playing else [])
         if path == "/Library/Refresh":
@@ -219,6 +226,12 @@ def test(origin, worker):
         call("/api/browse", {"kind":"movie","sort":"rating","page":0}, 400)
         call("/api/poster/non-imdb", expected=400)
         call("/api/batch", [], 400)
+        call("/api/labels", {"kind":"movie","ids":["tt1234567/other"]}, 400)
+        call("/api/labels", {"kind":"movie","ids":[]}, 400)
+        localized = json.loads(call("/api/labels", {"kind":"movie","ids":["tt1234567"] * 2})[0])
+        assert localized == {"tt1234567":{"source":"TMDB","tmdb":77,"year":2025,"name":"星河","overview":"测试简介"}}
+        call("/api/backdrop/invalid", expected=400)
+        call("/api/browse", {"kind":"movie","sort":"hot","genre":"unknown","page":1}, 400)
         call("/api/discard/"+"a"*32, {"confirm":"missing"}, 409)
         assert not any((root / "incoming").iterdir())
         movie = root / "library/Movies/Test/test.mp4"
@@ -247,6 +260,8 @@ def test(origin, worker):
         call("/api/discover", {"kind":"movie", "query":"demo"}, 403)
         call("/api/browse", {"kind":"movie","sort":"rating","page":1}, 403)
         call("/api/batch", [], 403)
+        call("/api/labels", {"kind":"movie","ids":["tt1234567"]}, 403)
+        call("/api/backdrop/tt1234567", expected=403)
         call("/api/poster/tt1234567", expected=403)
         call("/api/limits", {"down": 768, "up": 128, "peers": 12}, 403)
     call("/api/session", expected=204, method="DELETE")

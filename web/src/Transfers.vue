@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
 import { api, errorText, size, clock } from './api';
+import { ListVideo } from 'lucide-vue-next';
 import Catalog from './Catalog.vue';
 import Discovery from './Discovery.vue';
 defineProps<{ admin: boolean; initial: string }>();
@@ -193,47 +194,49 @@ function command(j: Row, cmd: string) {
   <section class="request" :class="{ wide: mode === 'online' && !preview }">
     <div class="heading">
       <h2>点片</h2>
-      <button @click="showRecords">下载记录{{ jobs.length ? ' · ' + jobs.length : '' }}</button>
-    </div>
-    <details v-if="disk" class="storage">
-      <summary>可新增 {{ size(disk.available) }} · 查看磁盘用量</summary>
-      <p>可新增 {{ size(disk.available) }}　·　剩余 {{ size(disk.free) }} / {{ size(disk.total) }}</p>
-      <progress :value="disk.used" :max="disk.total" aria-label="磁盘使用量"></progress>
-      <p>
-        已用 {{ size(disk.used) }}　·　任务待写入 {{ size(disk.reserved) }}　·　系统预留
-        {{ size(disk.reserve) }}
-      </p>
-    </details>
-    <div class="sources" v-if="!preview">
-      <button
-        :aria-pressed="mode === 'online'"
-        :disabled="busy"
-        @click="
-          mode = 'online';
-          reset();
-        "
-      >
-        在线点片
-      </button>
-      <button
-        :aria-pressed="mode === 'catalog'"
-        :disabled="busy"
-        @click="
-          mode = 'catalog';
-          reset();
-        "
-      >
-        公开片源
-      </button>
-      <button
-        :aria-pressed="mode === 'bt'"
-        :disabled="busy"
-        @click="
-          mode = 'bt';
-          reset();
-        "
-      >
-        磁力 / 种子
+      <div class="sources" v-if="!preview">
+        <button
+          :aria-pressed="mode === 'online'"
+          :disabled="busy"
+          @click="
+            mode = 'online';
+            reset();
+          "
+        >
+          在线点片
+        </button>
+        <button
+          :aria-pressed="mode === 'catalog'"
+          :disabled="busy"
+          @click="
+            mode = 'catalog';
+            reset();
+          "
+        >
+          公开片源
+        </button>
+        <button
+          :aria-pressed="mode === 'bt'"
+          :disabled="busy"
+          @click="
+            mode = 'bt';
+            reset();
+          "
+        >
+          磁力 / 种子
+        </button>
+      </div>
+      <details v-if="disk" class="storage">
+        <summary title="查看磁盘用量">可新增 {{ size(disk.available) }}</summary>
+        <p>可新增 {{ size(disk.available) }}　·　剩余 {{ size(disk.free) }} / {{ size(disk.total) }}</p>
+        <progress :value="disk.used" :max="disk.total" aria-label="磁盘使用量"></progress>
+        <p>
+          已用 {{ size(disk.used) }}　·　任务待写入 {{ size(disk.reserved) }}　·　系统预留
+          {{ size(disk.reserve) }}
+        </p>
+      </details>
+      <button class="history" @click="showRecords">
+        <ListVideo />下载记录{{ jobs.length ? ' · ' + jobs.length : '' }}
       </button>
     </div>
     <Discovery
@@ -410,67 +413,93 @@ function command(j: Row, cmd: string) {
 .request.wide {
   max-width: 1780px;
 }
-.request .storage {
-  font-size: 14px;
-}
-.request.wide .sources {
-  justify-content: center;
-  margin-block: 0 10px;
-}
+
 .request.wide .limits {
   max-width: 1024px;
   margin-inline: auto;
 }
-.request.wide .heading {
-  margin-bottom: 0;
-}
-.request.wide .heading h2 {
-  margin-block: 8px;
-}
-.request.wide .storage:not([open]) {
-  margin-bottom: 12px;
-}
-.request .heading button {
-  border-radius: 22px;
-}
-.request.wide .storage[open] + .sources {
-  margin-top: 10px;
-}
-.request.wide .storage summary {
-  width: fit-content;
-}
-@media (min-width: 1050px) {
-  .request.wide .sources {
-    margin-top: -44px;
-    pointer-events: none;
-  }
-  .request.wide .sources button {
-    pointer-events: auto;
-  }
-}
-
-.heading {
+.request .heading {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 22px;
+  margin: 4px 0 18px;
 }
-.storage summary {
+.request .heading h2 {
+  font-size: clamp(22px, 1.65vw, 32px);
+  margin: 0;
+  letter-spacing: 0.04em;
+}
+.heading .history {
+  border-radius: 24px;
   font-size: 14px;
 }
-@media (max-width: 520px) {
-  .request .sources {
-    gap: 5px;
-  }
-  .sources button {
-    flex: 1;
-    padding-inline: 4px;
-    font-size: 14px;
-  }
+.storage {
+  margin-left: auto;
+  font-size: 14px;
+}
+.storage summary {
+  padding-block: 10px;
+}
+.storage[open] {
+  order: 4;
+  flex-basis: 100%;
+  margin: 0;
+  padding: 4px 18px 10px;
+  border-radius: 18px;
+  background: var(--layer);
+}
+.storage[open] + .history,
+.sources + .history {
+  margin-left: auto;
 }
 .sources {
   display: flex;
-  gap: 10px;
-  margin: 24px 0 12px;
+  gap: 2px;
+  align-items: center;
+}
+.sources button {
+  font-size: 14px;
+  color: var(--muted);
+  background: transparent;
+}
+@media (max-width: 840px) {
+  .request .heading {
+    gap: 12px;
+  }
+  .sources {
+    order: 3;
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+  .sources button {
+    background: var(--layer);
+    padding-inline: 12px;
+  }
+  .sources {
+    gap: 6px;
+  }
+}
+@media (max-width: 540px) {
+  .request .heading {
+    gap: 10px 6px;
+    margin-bottom: 12px;
+  }
+  .heading .history {
+    padding-inline: 10px;
+  }
+  .storage summary {
+    font-size: 12px;
+  }
+  .sources button {
+    flex: 1;
+    padding-inline: 2px;
+    font-size: 13px;
+    min-height: 42px;
+  }
+  .heading .history svg {
+    display: none;
+  }
 }
 .sources [aria-pressed='true'] {
   background: var(--selected);

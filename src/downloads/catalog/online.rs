@@ -363,12 +363,28 @@ async fn versions_for(c: &Client, q: &Lookup, title: &str) -> (Vec<Release>, boo
     (items, partial)
 }
 
+pub(super) mod names;
 pub(super) mod wall;
+fn catalog_hop(from: &Url, to: &Url) -> bool {
+    from.origin().ascii_serialization() == META
+        && to.origin().ascii_serialization() == "https://cinemeta-catalogs.strem.io"
+        && to.username().is_empty()
+        && to.password().is_none()
+        && to.query().is_none()
+        && to.fragment().is_none()
+        && ["top", "year"].iter().any(|s| {
+            from.path().starts_with(&format!("/catalog/movie/{s}/"))
+                && to.path() == format!("/{s}{}", from.path())
+        })
+}
 fn http() -> Checked<Client> {
     Ok(Client::builder()
         .https_only(true)
         .no_proxy()
-        .redirect(Policy::none())
+        .redirect(Policy::custom(|a| match a.previous() {
+            [first] if catalog_hop(first, a.url()) => a.follow(),
+            _ => a.stop(),
+        }))
         .connect_timeout(Duration::from_secs(5))
         .user_agent("Cinema/1.0 (personal media library)")
         .build()?)
@@ -443,6 +459,27 @@ mod tests {
         );
         q.id = "tt1234/../malicious".into();
         assert!(!q.valid());
+    }
+    #[test]
+    fn only_cinemeta_chart_redirects() {
+        let from =
+            Url::parse("https://v3-cinemeta.strem.io/catalog/movie/top/skip=0.json").unwrap();
+        let to = Url::parse("https://cinemeta-catalogs.strem.io/top/catalog/movie/top/skip=0.json")
+            .unwrap();
+        assert!(catalog_hop(&from, &to));
+        assert!(!catalog_hop(&to, &to));
+        for u in [
+            "http://cinemeta-catalogs.strem.io",
+            "https://127.0.0.1",
+            "https://cinemeta-catalogs.strem.io.other.test",
+            "https://example.com@cinemeta-catalogs.strem.io",
+        ] {
+            assert!(!catalog_hop(
+                &from,
+                &Url::parse(&format!("{u}{}", to.path())).unwrap()
+            ));
+        }
+        assert!(!catalog_hop(&from, &to.join("/unrelated").unwrap()));
     }
     #[test]
     fn scope_and_identity() {

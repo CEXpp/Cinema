@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, nextTick } from 'vue';
 import {
   Search,
+  ChevronLeft,
   ChevronRight,
   ArrowLeft,
   ArrowDownToLine,
@@ -15,7 +16,16 @@ import {
 import { api, errorText, size } from './api';
 
 type Kind = 'movie' | 'series';
-type Hit = { id: string; name: string; year: string; overview?: string; rating?: string };
+type Hit = {
+  id: string;
+  name: string;
+  year: string;
+  overview?: string;
+  rating?: string;
+  moviedb_id?: number | string;
+  genres?: string[];
+  runtime?: string;
+};
 type Release = {
   name: string;
   provider: string;
@@ -62,7 +72,7 @@ const season = ref(0),
 
 type Card = Hit & { title?: string; season?: number; episode?: number; versions?: Release[] };
 type Picked = { key: string; card: Card; version: Release; target: string; title: string };
-const sort = ref('download_count'),
+const sort = ref('hot'),
   filterQuality = ref(''),
   genre = ref(''),
   page = ref(0),
@@ -82,6 +92,90 @@ const genres = [
   ['sci-fi', '科幻'],
   ['thriller', '惊悚'],
 ];
+type Label = { name?: string; overview?: string; tmdb?: number; year?: number };
+const labels = ref<Record<string, Label>>({});
+const tmdbLogo = new URL('./tmdb.svg', import.meta.url).href;
+const shelves = [
+  ['hot', '近期热门'],
+  ['fresh', '今年新片'],
+  ['rated', '高分精选'],
+  ['date_added', '最近收录'],
+  ['download_count', '经典热榜'],
+];
+const spotlight = ref(0),
+  fallback = ref(false),
+  stale = ref(false),
+  chartYear = ref(0);
+const broken = ref<Record<string, boolean>>({});
+const featured = computed(() =>
+  kind.value === 'movie' &&
+  !searched.value &&
+  !genre.value &&
+  !filterQuality.value &&
+  ['hot', 'fresh', 'rated'].includes(sort.value)
+    ? hits.value[spotlight.value]
+    : undefined,
+);
+const slides = computed(() => Math.min(hits.value.length, 6));
+function shift(delta: number) {
+  spotlight.value = (spotlight.value + delta + slides.value) % slides.value;
+}
+function localized(h: Hit) {
+  const match = labels.value[h.id];
+  if (!match || (match.tmdb && h.moviedb_id && match.tmdb !== Number(h.moviedb_id))) return;
+  const year = Number(h.year.slice(0, 4));
+  if (year && match.year && Math.abs(year - match.year) > 1) return;
+  return match;
+}
+const display = (h: Hit) => localized(h)?.name || h.name;
+const description = (h: Hit) => localized(h)?.overview || h.overview;
+function tags(h: Hit) {
+  const names =
+    h.genres
+      ?.map((tag) => genres.find(([k]) => k === tag.toLowerCase())?.[1])
+      .filter(Boolean)
+      .slice(0, 2) || [];
+  return [h.year, ...names, h.runtime?.replace(/^(\d+) min$/, '$1 分钟')].filter(Boolean).join('  ·  ');
+}
+// Resolve the first row independently. Slow translations never block selecting a version.
+function translate(cards: Hit[]) {
+  const ids = [...new Set(cards.map((h) => h.id))].filter((id) => !labels.value[id]);
+  const group = kind.value;
+  const request = async (batch: string[]) => {
+    try {
+      const entries = await api<Record<string, Label>>('labels', { kind: group, ids: batch });
+      Object.assign(labels.value, entries);
+    } catch {
+      /* Original titles remain available offline. */
+    }
+  };
+  if (ids.length) void request(ids.splice(0, 6));
+  while (ids.length) void request(ids.splice(0, 32));
+}
+const heading = computed(() =>
+  searched.value
+    ? '搜索结果'
+    : kind.value === 'series'
+      ? '剧集更新'
+      : shelves.find(([id]) => id === sort.value)?.[1],
+);
+const context = computed(() => {
+  if (searched.value) return '「' + searched.value + '」';
+  if (kind.value === 'series') return '按收录时间排序';
+  if (fallback.value) return '本页使用备用版本目录';
+  if (stale.value) return '上游暂不可用，显示缓存榜单';
+  if (!chartYear.value && ['hot', 'fresh'].includes(sort.value)) return '';
+  if (sort.value === 'hot' && chartYear.value) return chartYear.value - 1 + ' – ' + chartYear.value;
+  if (sort.value === 'fresh' && chartYear.value) return String(chartYear.value);
+  if (sort.value === 'rated') return '评分 7.0 及以上';
+  if (sort.value === 'download_count') return '按累计下载量排序';
+  return '按收录时间排序';
+});
+function switchChart(key: string) {
+  sort.value = key;
+  clearSearch();
+}
+
 const basket = ref<Picked[]>([]),
   expanded = ref(false),
   sending = ref(false),
@@ -135,6 +229,9 @@ async function browse(append = false) {
   const current = ++ticket;
   if (!append) {
     page.value = 0;
+    spotlight.value = 0;
+    fallback.value = stale.value = false;
+    chartYear.value = 0;
     hits.value = [];
     more.value = false;
     total.value = 0;
@@ -148,14 +245,25 @@ async function browse(append = false) {
       kind.value === 'movie'
         ? { sort: sort.value, genre: genre.value, quality: filterQuality.value }
         : { sort: 'date_added' };
-    const r = await api<{ items: Card[]; total: number; more: boolean }>('browse', {
+    const r = await api<{
+      items: Card[];
+      total: number | null;
+      more: boolean;
+      origin?: string;
+      stale?: boolean;
+      year?: number;
+    }>('browse', {
       kind: kind.value,
       page: n,
       ...options,
     });
     if (current !== ticket) return;
     merge(r.items);
-    total.value = r.total;
+    total.value = r.total ?? 0;
+    translate(r.items);
+    fallback.value ||= r.origin === 'fallback';
+    stale.value ||= !!r.stale;
+    chartYear.value = r.year ?? 0;
     page.value = n;
     more.value = r.more;
   } catch (e) {
@@ -324,6 +432,7 @@ async function search(next = kind.value) {
     const result = await api<{ items: Hit[] }>('discover', { kind: next, query });
     if (current !== ticket) return;
     hits.value = result.items;
+    translate(result.items);
     searched.value = query;
   } catch (e) {
     if (current === ticket) problem.value = errorText(e);
@@ -379,34 +488,97 @@ onMounted(() => {
 <template>
   <section class="discover" :class="{ detail: choice }" aria-label="在线点片">
     <template v-if="!choice">
-      <form class="finder" @submit.prevent="search()">
-        <div class="types">
-          <button type="button" :aria-pressed="kind === 'movie'" @click="search('movie')">电影</button>
-          <button type="button" :aria-pressed="kind === 'series'" @click="search('series')">
-            电视剧
+      <div class="discovery-bar">
+        <div class="types" aria-label="影片类别">
+          <button :aria-pressed="kind === 'movie'" @click="search('movie')">电影</button>
+          <button :aria-pressed="kind === 'series'" @click="search('series')">电视剧</button>
+        </div>
+        <div class="charts" v-if="kind === 'movie' && !searched" aria-label="电影榜单">
+          <button
+            v-for="[key, label] in shelves"
+            :key="key"
+            :aria-pressed="sort === key"
+            @click="switchChart(key)"
+          >
+            {{ label }}
           </button>
         </div>
-        <input
-          v-model="term"
-          aria-label="在线片名"
-          placeholder="中文名、原名或 IMDb 编号"
-          @search="!term.trim() && clearSearch()"
-          maxlength="100"
-          type="search"
+        <button v-if="searched" class="back" @click="clearSearch">
+          <ArrowLeft :size="17" />全部资源
+        </button>
+        <form class="finder" @submit.prevent="search()">
+          <input
+            v-model="term"
+            aria-label="在线片名"
+            placeholder="片名、原名或 IMDb 编号"
+            @search="!term.trim() && clearSearch()"
+            maxlength="100"
+            type="search"
+          />
+          <button aria-label="搜索" :disabled="!term.trim() || loading"><Search /></button>
+        </form>
+      </div>
+      <section v-if="featured" class="spotlight" aria-label="精选影片">
+        <img
+          class="scenery"
+          :class="{ vertical: broken[featured.id] }"
+          :key="featured.id"
+          alt=""
+          fetchpriority="high"
+          :src="(broken[featured.id] ? '/api/poster/' : '/api/backdrop/') + featured.id"
+          @error="broken[featured.id] ? hideImage($event) : (broken[featured.id] = true)"
         />
-        <button class="primary" :disabled="!term.trim() || loading"><Search :size="18" /> 搜索</button>
-      </form>
-      <button v-if="searched" class="back" @click="clearSearch">
-        <ArrowLeft :size="17" /> 全部资源
-      </button>
-      <div v-if="!searched" class="filters">
-        <template v-if="kind === 'movie'">
-          <select aria-label="排序" v-model="sort" @change="browse()">
-            <option value="download_count">热门下载</option>
-            <option value="date_added">最近更新</option>
-            <option value="rating">高分优先</option>
-            <option value="year">上映年份</option>
-          </select>
+        <div class="story">
+          <div class="film-facts">
+            <span v-if="featured.rating"><Star fill="currentColor" />{{ featured.rating }}</span
+            >{{ tags(featured) }}
+          </div>
+          <h2 :title="display(featured)">{{ display(featured) }}</h2>
+          <div class="original" v-if="featured.name !== display(featured)">{{ featured.name }}</div>
+          <p v-if="description(featured)">{{ description(featured) }}</p>
+          <div class="spot-actions">
+            <button
+              v-if="!existing(featured)"
+              class="pick"
+              :disabled="sending || locked"
+              :aria-pressed="position(featured) >= 0"
+              @click="toggle(featured)"
+            >
+              <Check v-if="position(featured) >= 0" /><Plus v-else />
+              {{ position(featured) >= 0 ? '已选 ' + (position(featured) + 1) : '加入待下载' }}
+            </button>
+            <button class="versions" @click="view(featured)">
+              {{ existing(featured) ? '查看记录' : '详情与版本' }}<ChevronRight />
+            </button>
+          </div>
+        </div>
+        <div class="paging" v-if="slides > 1">
+          <button aria-label="上一部推荐" @click="shift(-1)"><ChevronLeft /></button>
+          <span aria-live="polite">{{ spotlight + 1 }} / {{ slides }}</span>
+          <button aria-label="下一部推荐" @click="shift(1)"><ChevronRight /></button>
+        </div>
+      </section>
+      <div
+        v-else-if="
+          loading &&
+          !page &&
+          !term.trim() &&
+          !genre &&
+          !filterQuality &&
+          kind === 'movie' &&
+          ['hot', 'fresh', 'rated'].includes(sort)
+        "
+        class="spotlight waiting"
+        role="status"
+      >
+        正在核对近期影片和版本…
+      </div>
+      <div class="filters">
+        <div class="chart-title">
+          <h2>{{ heading }}</h2>
+          <span :class="{ warning: fallback || stale }">{{ context }}</span>
+        </div>
+        <template v-if="!searched && kind === 'movie'">
           <select aria-label="题材" v-model="genre" @change="browse()">
             <option value="">全部类型</option>
             <option v-for="g in genres" :key="g[0]" :value="g[0]">{{ g[1] }}</option>
@@ -418,11 +590,12 @@ onMounted(() => {
             <option>720p</option>
           </select>
         </template>
-        <strong v-else>剧集更新</strong>
-        <span class="tip" v-if="hits.length">点海报多选 · 点片名查看详情</span>
         <small v-if="total"
-          >{{ kind === 'movie' ? '电影' : '剧集版本' }} · {{ total.toLocaleString() }}</small
+          >目录共 {{ total.toLocaleString() }}{{ kind === 'series' ? ' 个版本' : ' 部' }}</small
         >
+        <span class="tip" v-if="hits.length">{{
+          searched ? '选择影片查看可用版本' : '点海报多选 · 按选择顺序下载'
+        }}</span>
       </div>
       <p v-if="searched && !hits.length">
         没有找到「{{ searched }}」。可以切换电影和电视剧，或使用原名、IMDb 编号再试。
@@ -442,14 +615,14 @@ onMounted(() => {
             :aria-pressed="h.title && !existing(h) ? position(h) >= 0 : undefined"
             :aria-label="
               (existing(h) || !h.title ? '查看 ' : position(h) >= 0 ? '取消选择 ' : '选择 ') +
-              h.name +
+              display(h) +
               ' ' +
               epName(h)
             "
             :disabled="sending || locked"
             @click="toggle(h)"
           >
-            <span class="fallback">{{ h.name }}</span>
+            <span class="fallback">{{ display(h) }}</span>
             <img
               alt=""
               :src="'/api/poster/' + h.id"
@@ -467,15 +640,19 @@ onMounted(() => {
               ><Star :size="13" fill="currentColor" />{{ h.rating }}</span
             >
           </button>
-          <button class="caption plain" :title="h.name + ' · 查看详情'" @click="view(h)">
-            <strong>{{ h.name }}</strong
+          <button
+            class="caption plain"
+            :title="display(h) + (display(h) === h.name ? '' : ' · ' + h.name) + ' · 查看详情'"
+            @click="view(h)"
+          >
+            <strong>{{ display(h) }}</strong
             ><ChevronRight :size="15" />
           </button>
           <div class="specs">
             <span v-if="h.year">{{ h.year }}</span>
             <select
               v-if="h.versions?.length"
-              :aria-label="h.name + ' 版本'"
+              :aria-label="display(h) + ' 版本'"
               :disabled="sending || !!existing(h)"
               :value="best(h)?.source"
               @change="changeVersion(h, ($event.target as HTMLSelectElement).value)"
@@ -494,19 +671,31 @@ onMounted(() => {
       <div class="more" v-if="more && !problem && !searched">
         <button :disabled="loading" @click="browse(true)">{{ loading ? '加载中…' : '加载更多' }}</button>
       </div>
+      <details class="credits">
+        <summary>数据来源</summary>
+        <p>
+          近期榜单与搜索来自 Cinemeta。影片和剧集版本由各发布目录提供，海报和剧照来自 MetaHub。中文资料由
+          Jellyfin 的 TMDB 服务提供，缺失的译名由 Wikidata 补充。
+        </p>
+        <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer"
+          ><img :src="tmdbLogo" alt="TMDB" /> The Movie Database</a
+        >
+        <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
+      </details>
     </template>
     <template v-else>
       <button class="back" @click="back" :disabled="locked">
         <ArrowLeft :size="17" /> {{ searched ? '返回搜索结果' : '返回海报墙' }}
       </button>
-      <h2>{{ choice.name }}</h2>
+      <h2>{{ display(choice) }}</h2>
+      <p v-if="display(choice) !== choice.name">{{ choice.name }}</p>
       <p>
         {{ choice.year }} · {{ choice.id }}
         <span v-if="details?.item.rating"> · IMDb {{ details.item.rating }}</span>
       </p>
-      <details v-if="details?.item.overview">
+      <details v-if="description(choice) || details?.item.overview">
         <summary>剧情简介</summary>
-        <p>{{ details.item.overview }}</p>
+        <p>{{ description(choice) || details?.item.overview }}</p>
       </details>
       <div v-if="queries.length" class="seasons">
         <select
@@ -619,11 +808,11 @@ onMounted(() => {
       <div class="chosen" v-if="expanded">
         <div v-for="(entry, n) in basket" :key="entry.key">
           <b>{{ n + 1 }}</b
-          ><span>{{ entry.card.name }} {{ epName(entry.card) }}</span>
+          ><span>{{ display(entry.card) }} {{ epName(entry.card) }}</span>
           <small>{{ displayQuality(entry.version) }} · {{ size(entry.version.size) }}</small>
           <button
             :disabled="sending"
-            :aria-label="'移除 ' + entry.card.name"
+            :aria-label="'移除 ' + display(entry.card)"
             @click="
               basket.splice(n, 1);
               batchError = '';
@@ -678,7 +867,7 @@ onMounted(() => {
 </template>
 <style scoped>
 .discover {
-  margin-block: 22px;
+  margin-block: 12px 22px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -803,10 +992,7 @@ label select {
   max-width: 850px;
   margin-inline: auto;
 }
-.discover .finder {
-  max-width: 820px;
-  margin: 0 auto;
-}
+
 .filters,
 .specs,
 .more,
@@ -818,7 +1004,7 @@ label select {
   gap: 10px;
 }
 .filters {
-  margin: 24px 0 20px;
+  margin: 22px 0 16px;
   flex-wrap: wrap;
 }
 .filters select {
@@ -1120,6 +1306,418 @@ label select {
   .tip {
     width: 100%;
     margin: 5px 0 0;
+  }
+}
+
+.discovery-bar,
+.charts,
+.film-facts,
+.story .spot-actions,
+.paging,
+.chart-title,
+.credits a {
+  display: flex;
+  align-items: center;
+}
+.discovery-bar {
+  gap: clamp(12px, 1.6vw, 34px);
+  margin-bottom: 18px;
+}
+.discovery-bar .types {
+  flex-wrap: nowrap;
+  padding: 4px;
+  background: var(--layer);
+  border-radius: 30px;
+  flex: none;
+}
+.discovery-bar .types button {
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+  padding-inline: 18px;
+  font-size: 15px;
+}
+.charts {
+  gap: clamp(6px, 1.3vw, 30px);
+  white-space: nowrap;
+}
+.discover .charts button {
+  position: relative;
+  background: none;
+  box-shadow: none;
+  color: var(--muted);
+  padding: 0 4px;
+  font-size: 15px;
+}
+.discover .charts button:hover,
+.discover .charts button[aria-pressed='true'] {
+  color: var(--ink);
+  background: none;
+  box-shadow: none;
+}
+.charts button[aria-pressed='true']:after {
+  content: '';
+  height: 3px;
+  border-radius: 5px;
+  position: absolute;
+  bottom: 0;
+  left: 30%;
+  right: 30%;
+  background: var(--accent);
+}
+.discover .finder {
+  margin-left: auto;
+  flex-wrap: nowrap;
+  width: clamp(246px, 25vw, 420px);
+  gap: 0;
+  padding: 3px 4px 3px 12px;
+}
+.discover .finder button {
+  padding: 0;
+  background: transparent;
+  color: var(--ink);
+}
+.discover .finder button:not(:disabled) {
+  background: var(--selected);
+  box-shadow: var(--rim);
+}
+.discover .finder:focus-within {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.discover .finder input[type='search'] {
+  padding: 0 6px;
+  min-height: 40px;
+  font-size: 14px;
+  outline: none;
+}
+.spotlight {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: linear-gradient(120deg, #20363c, #112029);
+  border-radius: calc(var(--radius) + 8px);
+  display: flex;
+  align-items: center;
+  min-height: clamp(282px, 23.5vw, 386px);
+  margin-bottom: 28px;
+}
+.spotlight.waiting {
+  justify-content: center;
+  color: var(--muted);
+  font-size: 14px;
+}
+.scenery {
+  position: absolute;
+  right: 0;
+  top: 0;
+  z-index: -2;
+  object-fit: cover;
+  width: 74%;
+  height: 100%;
+  object-position: center 32%;
+}
+.scenery.vertical {
+  width: 40%;
+  object-fit: contain;
+  object-position: 60% center;
+}
+.spotlight:before,
+.spotlight:after {
+  position: absolute;
+  inset: 0;
+  content: '';
+  pointer-events: none;
+  border-radius: inherit;
+}
+.spotlight:before {
+  z-index: -1;
+  background:
+    linear-gradient(90deg, #101e24 0%, #101e24 26%, #101e24eb 34%, #101e2400 70%),
+    linear-gradient(0deg, #08151cc4, transparent 60%);
+}
+.spotlight:after {
+  box-shadow:
+    inset 0 0 0 1px #ffffff24,
+    inset 0 1px 1px #fff3;
+}
+.story {
+  padding: clamp(24px, 2.4vw, 44px) clamp(24px, 3.1vw, 56px);
+  max-width: 55%;
+  text-shadow: 0 2px 8px #05131a99;
+}
+.film-facts {
+  font-size: 14px;
+  color: #e2ebef;
+  gap: 15px;
+  white-space: pre-wrap;
+  line-height: 1.65;
+}
+.film-facts span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #ffda88;
+  font-weight: 650;
+}
+.film-facts svg {
+  width: 16px;
+  height: 16px;
+}
+.discover .story h2 {
+  font-weight: 700;
+  letter-spacing: 0.015em;
+  line-height: 1.22;
+  font-size: clamp(32px, 3.15vw, 58px);
+  margin: 12px 0 0;
+  text-wrap: balance;
+}
+.story p,
+.story h2 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.original {
+  color: #c3cdd2;
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 6px;
+}
+.story p {
+  color: #d6e0e5;
+  line-height: 1.7;
+  margin: 12px 0 0;
+  font-size: clamp(14px, 1vw, 17px);
+  max-width: 560px;
+}
+.spot-actions {
+  gap: 12px;
+  margin-top: 22px;
+}
+.spot-actions button,
+.paging button {
+  backdrop-filter: blur(18px);
+  box-shadow:
+    inset 0 0 0 1px #fff2,
+    inset 0 1px 1px #fff4;
+  background: #ffffff1a;
+}
+.spot-actions button {
+  font-size: 14px;
+  min-height: 44px;
+  padding-inline: 18px;
+  font-weight: 600;
+}
+.discover button.pick {
+  color: #10202a;
+  background: #f4f9fe;
+}
+.spot-actions button:hover,
+.paging button:hover {
+  box-shadow: var(--lit);
+}
+.paging {
+  position: absolute;
+  bottom: 22px;
+  right: 24px;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  text-shadow: 0 1px 3px #000;
+}
+.paging button {
+  padding: 0;
+  background: #0a151c77;
+}
+.chart-title {
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-right: auto;
+}
+.discover .chart-title h2 {
+  font-size: clamp(19px, 1.5vw, 26px);
+  margin: 0;
+}
+.chart-title span {
+  font-size: 14px;
+  color: var(--muted);
+}
+.chart-title span.warning {
+  color: #f3ce91;
+}
+.credits {
+  font-size: 13px;
+  margin: 24px 0;
+  color: var(--muted);
+}
+.credits a {
+  width: fit-content;
+  color: inherit;
+  gap: 14px;
+  margin-block: 14px;
+  text-decoration: none;
+}
+.credits img {
+  width: 100px;
+  max-height: 42px;
+}
+.credits p {
+  font-size: 13px;
+}
+@media (max-width: 1080px) {
+  .discovery-bar {
+    flex-wrap: wrap;
+    gap: 10px 16px;
+  }
+  .charts {
+    order: 3;
+    width: 100%;
+    gap: 24px;
+  }
+  .discovery-bar .finder {
+    width: min(44%, 380px);
+  }
+  .story {
+    max-width: 65%;
+  }
+  .filters .tip {
+    display: none;
+  }
+}
+@media (max-width: 760px) {
+  .discovery-bar {
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .discovery-bar .types {
+    width: auto;
+  }
+  .discovery-bar .types button {
+    font-size: 14px;
+    padding-inline: 11px;
+    flex: auto;
+  }
+  .discovery-bar .finder {
+    flex: 1;
+    min-width: 130px;
+    width: auto;
+  }
+  .discovery-bar .finder input[type='search'] {
+    font-size: 16px;
+  }
+  .charts {
+    gap: 8px;
+    justify-content: space-between;
+    overflow: auto;
+    scrollbar-width: none;
+  }
+  .discover .charts button {
+    font-size: 14px;
+    padding: 0 1px;
+    min-height: 44px;
+  }
+  .spotlight {
+    min-height: 320px;
+    align-items: end;
+    margin-bottom: 20px;
+  }
+  .scenery {
+    width: 100%;
+    object-position: center 22%;
+  }
+  .scenery.vertical {
+    width: 100%;
+    object-position: right top;
+  }
+  .spotlight:before {
+    background: linear-gradient(0deg, #09171dfc 0%, #09171dd9 33%, #09171d00 90%);
+  }
+  .story {
+    padding: 20px 16px;
+    max-width: 100%;
+    width: 100%;
+  }
+  .story .film-facts {
+    font-size: 12px;
+    gap: 10px;
+  }
+  .discover .story h2 {
+    font-size: 26px;
+    margin-top: 7px;
+  }
+  .story p {
+    display: none;
+  }
+  .original {
+    font-size: 12px;
+  }
+  .paging {
+    right: 12px;
+    top: 12px;
+    bottom: auto;
+    gap: 6px;
+  }
+  .paging button {
+    width: 44px;
+    height: 44px;
+  }
+  .spot-actions {
+    gap: 8px;
+    margin-top: 16px;
+  }
+  .spot-actions button {
+    font-size: 13px;
+    padding-inline: 12px;
+  }
+  .chart-title {
+    gap: 8px;
+  }
+  .chart-title span {
+    font-size: 12px;
+  }
+}
+@media (max-width: 545px) {
+  .chart-title {
+    flex-basis: 100%;
+    margin-bottom: 6px;
+  }
+  .discovery-bar .types button {
+    font-size: 13px;
+    padding-inline: 9px;
+  }
+  .discovery-bar .finder {
+    padding-left: 4px;
+  }
+  .discovery-bar .finder input::placeholder {
+    font-size: 13px;
+  }
+  .discovery-bar .back {
+    order: 3;
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+}
+@media (max-width: 372px) {
+  .charts {
+    gap: 5px;
+  }
+  .discover .charts button {
+    font-size: 12px;
+  }
+  .spot-actions button {
+    padding-inline: 8px;
+  }
+}
+.discovery-bar .types button[aria-pressed='true'] {
+  color: var(--ink);
+}
+@media (max-width: 545px) {
+  .discover .discovery-bar .finder input[type='search'] {
+    padding: 0 2px;
+    font-size: 14px;
   }
 }
 </style>

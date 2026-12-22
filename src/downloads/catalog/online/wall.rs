@@ -1,5 +1,6 @@
 //! Paginate the actual release feeds. Never load a URL supplied by a feed or the browser.
 use super::*;
+mod picks;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::LazyLock;
 
@@ -25,14 +26,12 @@ impl Browse {
             && matches!(self.quality.as_str(), "" | "720p" | "1080p" | "2160p")
             && match self.kind.as_str() {
                 "movie" => {
-                    matches!(
-                        self.sort.as_str(),
-                        "download_count" | "date_added" | "rating" | "year"
-                    ) && self.genre.len() <= 32
-                        && self
-                            .genre
-                            .bytes()
-                            .all(|b| b.is_ascii_alphabetic() || b == b'-')
+                    (picks::curated(&self.sort)
+                        || matches!(
+                            self.sort.as_str(),
+                            "download_count" | "date_added" | "rating" | "year"
+                        ))
+                        && picks::genre_allowed(&self.genre)
                 }
                 "series" => {
                     self.sort == "date_added" && self.genre.is_empty() && self.quality.is_empty()
@@ -62,7 +61,21 @@ pub(in crate::downloads::catalog) async fn poster(
     if !imdb(&id) {
         return Err(INVALID);
     }
-    let Json(data) = exchange(&s, format!("ia-poster:{id}"), FAILED).await?;
+    artwork(&s, &id).await
+}
+pub(in crate::downloads::catalog) async fn backdrop(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    requester(&s, &h).await?;
+    if !imdb(&id) {
+        return Err(INVALID);
+    }
+    artwork(&s, &format!("wide-{id}")).await
+}
+async fn artwork(s: &Server, id: &str) -> Result<Response> {
+    let Json(data) = exchange(s, format!("ia-poster:{id}"), FAILED).await?;
     let bytes = STANDARD
         .decode(data.as_str().ok_or(FAILED)?)
         .map_err(|_| FAILED)?;
@@ -82,7 +95,12 @@ fn picture_type(buf: &[u8]) -> Option<&'static str> {
 }
 type Posters = std::collections::VecDeque<(String, String)>;
 pub(in crate::downloads::catalog) async fn image(id: &str) -> Checked<String> {
-    ensure!(imdb(id));
+    let (shape, external, limit) = if let Some(key) = id.strip_prefix("wide-") {
+        ("background/medium", key, 2_000_000)
+    } else {
+        ("poster/small", id, 360000)
+    };
+    ensure!(imdb(external));
     static POSTERS: LazyLock<Mutex<Posters>> = LazyLock::new(Mutex::default);
     if let Some((_, data)) = POSTERS.lock().await.iter().find(|p| p.0 == id) {
         return Ok(data.clone());
@@ -119,7 +137,7 @@ pub(in crate::downloads::catalog) async fn image(id: &str) -> Checked<String> {
         .get()
         .context("poster client")?
         .get(format!(
-            "https://images.metahub.space/poster/small/{id}/img"
+            "https://images.metahub.space/{shape}/{external}/img"
         ))
         .timeout(Duration::from_secs(9))
         .send()
@@ -127,19 +145,48 @@ pub(in crate::downloads::catalog) async fn image(id: &str) -> Checked<String> {
     ensure!(response.status() == StatusCode::OK);
     let mut buf = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        ensure!(buf.len() + chunk.len() <= 360000);
+        ensure!(buf.len() + chunk.len() <= limit);
         buf.extend_from_slice(&chunk);
     }
     ensure!(picture_type(&buf).is_some());
     let encoded = STANDARD.encode(buf);
     let mut cache = POSTERS.lock().await;
-    while cache.len() >= 96 {
+    while cache.len() >= 96
+        || cache.iter().map(|v| v.1.len()).sum::<usize>() + encoded.len() > 16_000_000
+    {
         cache.pop_front();
     }
     cache.push_back((id.into(), encoded.clone()));
     Ok(encoded)
 }
 
+fn movie_card(m: &Value, b: &Browse) -> Option<Value> {
+    let id = m["imdb_code"].as_str().filter(|s| imdb(s))?;
+    let name = label(&m["title"]);
+    if name.trim().is_empty() {
+        return None;
+    }
+    let year = number(&m["year"])
+        .filter(|y| *y > 0)
+        .map(|y| y.to_string())
+        .unwrap_or_default();
+    let q = Lookup {
+        kind: "movie".into(),
+        id: id.into(),
+        ..Default::default()
+    };
+    let mut versions = movie_versions(m);
+    versions.retain(|r| b.quality.is_empty() || r.quality == b.quality);
+    if versions.is_empty() {
+        return None;
+    }
+    let rating = m["rating"]
+        .as_f64()
+        .filter(|r| *r > 0.0 && *r <= 10.0)
+        .map(|r| format!("{r:.1}"));
+    Some(json!({"id":id,"name":name,"year":year,"rating":rating,
+            "title":directory(&name,&year,&q),"versions":versions}))
+}
 fn cards(movies: &Value, b: &Browse) -> Checked<Value> {
     let data = &movies["data"];
     let total = number(&data["movie_count"]).context("count")?;
@@ -149,30 +196,11 @@ fn cards(movies: &Value, b: &Browse) -> Checked<Value> {
         let Some(id) = m["imdb_code"].as_str().filter(|x| imdb(x)) else {
             continue;
         };
-        let name = label(&m["title"]);
-        if name.trim().is_empty() || !seen.insert(id) {
-            continue;
+        if seen.insert(id)
+            && let Some(item) = movie_card(m, b)
+        {
+            items.push(item);
         }
-        let year = number(&m["year"])
-            .filter(|y| *y > 0)
-            .map(|y| y.to_string())
-            .unwrap_or_default();
-        let q = Lookup {
-            kind: "movie".into(),
-            id: id.into(),
-            ..Default::default()
-        };
-        let mut versions = movie_versions(m);
-        versions.retain(|r| b.quality.is_empty() || r.quality == b.quality);
-        if versions.is_empty() {
-            continue;
-        }
-        let rating = m["rating"]
-            .as_f64()
-            .filter(|r| *r > 0.0 && *r <= 10.0)
-            .map(|r| format!("{r:.1}"));
-        items.push(json!({"id":id,"name":name,"year":year,"rating":rating,
-            "title":directory(&name,&year,&q),"versions":versions}));
     }
     Ok(json!({"total":total,"items":items,"more":u64::from(b.page)*PAGE<total}))
 }
@@ -268,17 +296,28 @@ pub(in crate::downloads::catalog) async fn page(raw: &str) -> Checked<Value> {
         .await?;
         return episodes(&v, b.page);
     }
+    if picks::curated(&b.sort) {
+        return picks::feed(b, &c).await;
+    }
+    all_movies(&c, &b, &b.sort).await
+}
+async fn all_movies(c: &Client, b: &Browse, sort: &str) -> Checked<Value> {
     let mut req = c
         .get(MOVIES)
         .query(&[("limit", PAGE), ("page", u64::from(b.page))])
-        .query(&[("sort_by", b.sort.as_str()), ("order_by", "desc")]);
+        .query(&[("sort_by", sort), ("order_by", "desc")]);
     if !b.genre.is_empty() {
         req = req.query(&[("genre", &b.genre)]);
     }
     if !b.quality.is_empty() {
         req = req.query(&[("quality", &b.quality)]);
     }
-    cards(&data(req).await?, &b)
+    let mut result = cards(&data(req).await?, b)?;
+    if let Some(rows) = result["items"].as_array_mut() {
+        let year = picks::current_year();
+        rows.retain(|m| number(&m["year"]).is_none_or(|y| y <= year));
+    }
+    Ok(result)
 }
 #[cfg(test)]
 mod tests {
