@@ -28,6 +28,10 @@ install -d -m 0700 "$root/tls"
 
 下载目录和片库必须位于同一文件系统，支持 Linux 的无覆盖重命名。下载进程只挂载暂存目录和通信目录，Jellyfin 只读挂载家庭片库。保护 `state` 目录，SQLite 中的未完成任务可能包含种子元数据。
 
+### 自动申请及续期证书
+
+若没有自备证书，将 `compose.https.yaml` 复制为 `compose.override.yaml`，保留 `caddy/Automatic`，并创建空的 tls 目录。先完成下述 Jellyfin 初始化，再启动网关。将域名解析到服务器并绑定可达的地址，开放 TCP 80 用于 HTTP-01 与重定向，TCP 8920 用于网页。Caddy 在命名卷内保存证书并自动续期。访问时填写完整网址和 8920 端口。首次注册证书前请确认接受证书机构协议。
+
 ## 初始化 Jellyfin
 
 ```sh
@@ -65,31 +69,32 @@ docker compose -f compose.yaml -f compose.clients.yaml up -d --wait
 
 确认前检查来源及授权、文件名和目标片库。入库文件夹建议写作“片名 (年份)”。已有同名目录会阻止入库。完成后服务使用发起人的会话请求刷新，若会话已失效，在 Jellyfin 中手动扫描。没有自动清理。若需排查，先暂停相关任务，查看 `docker compose ps` 和 `docker compose logs --tail=100 cinema transfer`。不要公开日志、种子、密钥或真实片库信息。
 
-## GitHub Actions 发布
+## 自动部署和回退
 
-推送与拉取请求只运行构建和测试。首次部署和网关配置需要独立完成。后续工作流只切换 Cinema 和 transfer 两个容器的镜像，保留服务器上的 Compose、Jellyfin、证书与数据。若变更配置或数据结构，请在发布前另外审核兼容性并备份。
+仓库所有者推送到 main 或在 Actions 手动选择部署时，测试全部通过后发布 Linux amd64 镜像。拉取请求只测试。配置 production 环境仅允许 main 部署。需要暂停人工审核时，保留分支限制并移除该环境的必审人。需要重新开启时在该环境恢复必审人。
 
-默认从维护者电脑发布。无需将 SSH 私钥交给 GitHub。审核通过后，Actions 校验镜像并生成绑定本次运行、提交和文件摘要的回执。此模式中 Actions 成功只代表发布已批准，实际部署结果由本机命令和服务器验收确认。
+服务器从 GitHub 的公开 Releases 拉取镜像，不在 GitHub 存放服务器私钥。只有公开仓库使用此模式。镜像只含构建结果和运行时，不含服务器配置或用户媒体。保护仓库所有者的账号和 main 分支，具备发布权限的人员可以更新服务器代码。
 
-在已安装 gh、Python 3 和 OpenSSH 的电脑上登录 gh，使用已固定 SSH 主机密钥的连接。将 `cinema-release` 安装到服务器的 `/usr/local/sbin/cinema-release`，由管理员管理。新机器首次从流水线安装时，先完成目录、配置、证书及 Jellyfin 初始化。将批准的完整提交号单独一行写入服务器 `/opt/cinema/.initial-release`，仅首次安装需要。使用下面的命令，替换示例参数。
+首次安装后，在服务器 `/opt/cinema` 中执行以下步骤。服务端脚本、数据库迁移、Compose、证书配置等变化需要额外核对，自动升级只切换 cinema 和 transfer 两个容器。
 
 ```sh
-python3 deploy/release-local.py --repo OWNER/REPO --run RUN_ID --host SSH_ALIAS
+install -m 0750 cinema-release /usr/local/sbin/cinema-release
+install -m 0750 cinema-update.py /usr/local/sbin/cinema-update
+install -m 0644 cinema-update.service cinema-update.timer /etc/systemd/system/
+printf 'CINEMA_REPO=OWNER/REPO\n' > update.env
+chmod 600 update.env
+systemctl daemon-reload
+systemctl enable --now cinema-update.timer
+systemctl start cinema-update.service
+journalctl -u cinema-update.service -n 30
 ```
 
-脚本核对运行状态、审批人、当前 main、回执和镜像摘要，通过 SSH 发送到已有的主机。可用 `--identity` 和 `--known-hosts` 指定本地文件。需要可运行发布脚本的主机管理账号。
+替换示例中的 OWNER/REPO。默认每五分钟检查一次。更新器检查 main 的提交号、工作流来源和结果、发布资产大小以及双重 SHA-256 校验。512 MiB 限制只针对程序镜像。发布脚本等待容器健康，检查网页和媒体库，失败会尝试切回前一版本。工作流完成后用 `cat /opt/cinema/.deployed` 核实主机实际版本。
 
-也可以单独配置 Actions 直连 SSH。配置环境后执行以下流程，已配置 `DEPLOY_HOST` 时不再需要手动运行本地命令。
-
-1. 在个人仓库创建 `production` 环境，指定仓库所有者为唯一必审人，禁止管理员绕过，仅允许 `main` 分支。个人维护者需要允许自己审核手动发起的申请。
-2. 在主机上将 `cinema-release` 安装为只允许受信管理员修改的可执行文件，例如 `/usr/local/sbin/cinema-release`。发布用户需能操作 Docker 和读取部署配置，此权限很高。使用独立密钥，在该用户的 `authorized_keys` 为对应公钥添加 `restrict,command="/usr/local/sbin/cinema-release"` 前缀。不要给该密钥交互式 shell。
-3. 只在 `production` 环境配置 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_KEY`、`DEPLOY_KNOWN_HOSTS`，可选 `DEPLOY_PORT`（默认 22）。通过可信渠道核对 SSH 主机指纹。不得在仓库、工作流参数、聊天或日志中粘贴私钥。
-4. 所有者在 Actions → Cinema → Run workflow 选择 main 并勾选部署。检查测试和提交，核实待发布内容后，在 Review deployments 审核。未审批时不会进入发布任务。工作流再次检查分支与审核策略，校验镜像包摘要并通过 SSH 传输。
-
-发布脚本要求 `/opt/cinema/.env` 和已运行的实例，保留 `cinema:previous`。如果切换后健康检查失败会尝试切回上一版。请监控磁盘中的旧镜像，不要在播放期间随意清理。手工回滚前先确认数据库兼容性。
+手动回退前先停更新器并检查数据库兼容性。先解决触发回退的问题，再恢复定时器。
 
 ```sh
-cd /opt/cinema
+systemctl stop cinema-update.timer
 CINEMA_IMAGE=cinema:previous docker compose up -d --no-deps --wait transfer cinema
 docker tag cinema:previous cinema:local
 ```

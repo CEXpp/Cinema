@@ -1,0 +1,25 @@
+{
+    auto_https disable_redirects
+    servers {
+        protocols h1 h2
+    }
+}
+
+http://{$CINEMA_HOST} {
+    redir https://{$CINEMA_HOST}:8920{uri} 302
+}
+
+https://{$CINEMA_HOST}:8920 {
+    tls {
+        issuer acme {
+            disable_tlsalpn_challenge
+        }
+    }
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        X-Frame-Options DENY
+        -Server
+    }
+    reverse_proxy cinema:8080
+}

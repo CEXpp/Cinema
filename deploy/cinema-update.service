@@ -1,0 +1,16 @@
+[Unit]
+Description=Apply tested Cinema releases from the configured public repository
+After=docker.service network-online.target
+Requires=docker.service
+ConditionPathExists=/opt/cinema/update.env
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/cinema
+EnvironmentFile=/opt/cinema/update.env
+ExecStart=/usr/local/sbin/cinema-update
+TimeoutStartSec=10min
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectHome=true
+UMask=0077

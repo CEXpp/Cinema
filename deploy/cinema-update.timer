@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Cinema production updates
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=20
+Unit=cinema-update.service
+
+[Install]
+WantedBy=timers.target

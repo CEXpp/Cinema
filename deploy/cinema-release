@@ -8,7 +8,9 @@ exec 9>.release.lock
 flock -n 9
 test -f .env
 test -f compose.yaml
-previous=$(docker compose images -q cinema | head -1)
+cid=$(docker compose ps -q cinema </dev/null)
+previous=""
+if [[ -n "$cid" ]]; then previous=$(docker inspect --format '{{.Image}}' "$cid"); fi
 if [[ -z "$previous" ]]; then
   test -f .initial-release && test "$(cat .initial-release)" = "$rev" || { echo 'Initial provisioning required' >&2; exit 1; }
 fi
@@ -16,7 +18,16 @@ docker load
 docker image inspect "cinema:$rev" >/dev/null
 if [[ -n "$previous" ]]; then docker tag "$previous" cinema:previous; fi
 switch() {
-  CINEMA_IMAGE="$1" docker compose up -d --pull never --no-deps --wait --wait-timeout 75 transfer cinema
+  CINEMA_IMAGE="$1" docker compose up -d --pull never --no-deps --wait --wait-timeout 120 transfer cinema </dev/null || return 1
+  local cid app_ip jf_ip
+  cid=$(docker compose ps -q cinema)
+  app_ip=$(docker inspect --format '{{(index .NetworkSettings.Networks "cinema_frontend").IPAddress}}' "$cid")
+  jf_ip=$(docker inspect --format '{{(index .NetworkSettings.Networks "cinema_media").IPAddress}}' "$(docker compose ps -q jellyfin)")
+  [[ -n "$jf_ip" && -n "$app_ip" ]] || return 1
+  curl --noproxy '*' -fsS --max-time 12 "http://$app_ip:8080/healthz" | grep -qx ok || return 1
+  curl --noproxy '*' -fsS --max-time 12 "http://$app_ip:8080/" | grep -q 'id="app"' || return 1
+  curl --noproxy '*' -fsS --max-time 12 "http://$jf_ip:8096/health" | grep -qi healthy || return 1
+  [[ "$(curl --noproxy '*' -sS --max-time 12 -o /dev/null -w '%{http_code}' "http://$app_ip:8080/api/items")" == 401 ]]
 }
 if ! switch "cinema:$rev"; then
   if [[ -n "$previous" ]]; then switch cinema:previous; fi

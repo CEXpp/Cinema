@@ -1,0 +1,10 @@
+services:
+  caddy:
+    ports:
+      - "${CINEMA_BIND_IP:-127.0.0.1}:80:80/tcp"
+    volumes:
+      - type: bind
+        source: ./caddy/Automatic
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind: {create_host_path: false}
