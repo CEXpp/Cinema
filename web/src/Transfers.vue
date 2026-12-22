@@ -66,6 +66,7 @@ type Disk = {
 };
 type Plan = { preview: string; size: number; files: [string, number][]; disk: Disk };
 type Row = {
+  position?: number;
   id: string;
   title: string;
   state: string;
@@ -76,6 +77,7 @@ type Row = {
 };
 const labels: Record<string, string> = {
   queued: '等待中',
+  review: '实际文件超出预留，请核对大小后确认',
   running: '正在下载',
   stopping: '正在暂停',
   paused: '已暂停',
@@ -188,7 +190,7 @@ function command(j: Row, cmd: string) {
 }
 </script>
 <template>
-  <section class="request">
+  <section class="request" :class="{ wide: mode === 'online' && !preview }">
     <div class="heading">
       <h2>点片</h2>
       <button @click="showRecords">下载记录{{ jobs.length ? ' · ' + jobs.length : '' }}</button>
@@ -243,6 +245,7 @@ function command(j: Row, cmd: string) {
       :locked="busy"
       :problem="error"
       @clear="reset"
+      @submitted="refresh"
       @order="order"
       @records="showRecords"
       @play="emit('play', $event)"
@@ -332,7 +335,9 @@ function command(j: Row, cmd: string) {
     <h2 ref="records">下载记录</h2>
     <p v-if="!jobs.length">还没有任务。</p>
     <div class="queue-row" v-for="j in jobs" :key="j.id">
-      <strong>{{ j.title }}</strong>
+      <strong
+        ><span v-if="j.state === 'queued'">排队第 {{ j.position }} 位 · </span>{{ j.title }}</strong
+      >
       <p>
         {{ j.target === 'Movies' ? '电影' : '剧集' }} · {{ size(j.size) }} ·
         {{ j.item ? '已识别，可播放' : labels[j.state] }}
@@ -377,8 +382,11 @@ function command(j: Row, cmd: string) {
         >
           继续下载
         </button>
+        <button v-if="j.state === 'review'" :disabled="busy" @click="command(j, 'approve')">
+          确认 {{ size(j.size) }} 并继续
+        </button>
         <button
-          v-if="['paused', 'error', 'queued'].includes(j.state)"
+          v-if="['paused', 'error', 'queued', 'review'].includes(j.state)"
           @click="command(j, 'cancel')"
           :disabled="busy"
         >
@@ -399,6 +407,48 @@ function command(j: Row, cmd: string) {
   </section>
 </template>
 <style scoped>
+.request.wide {
+  max-width: 1780px;
+}
+.request .storage {
+  font-size: 14px;
+}
+.request.wide .sources {
+  justify-content: center;
+  margin-block: 0 10px;
+}
+.request.wide .limits {
+  max-width: 1024px;
+  margin-inline: auto;
+}
+.request.wide .heading {
+  margin-bottom: 0;
+}
+.request.wide .heading h2 {
+  margin-block: 8px;
+}
+.request.wide .storage:not([open]) {
+  margin-bottom: 12px;
+}
+.request .heading button {
+  border-radius: 22px;
+}
+.request.wide .storage[open] + .sources {
+  margin-top: 10px;
+}
+.request.wide .storage summary {
+  width: fit-content;
+}
+@media (min-width: 1050px) {
+  .request.wide .sources {
+    margin-top: -44px;
+    pointer-events: none;
+  }
+  .request.wide .sources button {
+    pointer-events: auto;
+  }
+}
+
 .heading {
   display: flex;
   align-items: center;

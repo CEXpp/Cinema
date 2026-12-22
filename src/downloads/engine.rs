@@ -222,14 +222,20 @@ fn discard(path: &std::path::Path, manifest: &str) -> Result<()> {
 async fn serve_one(
     mut conn: UnixStream,
     base: PathBuf,
-    locks: Arc<[tokio::sync::Semaphore; 3]>,
+    locks: Arc<[tokio::sync::Semaphore; 4]>,
 ) -> Result<()> {
     let mut reader = BufReader::new(&mut conn);
     let cmd: Command = tokio::time::timeout(Duration::from_secs(5), recv(&mut reader)).await??;
     let preview = cmd.job.is_empty();
     let _permit = tokio::time::timeout(
-        Duration::from_secs(4),
-        locks[if preview && cmd.source.starts_with("ia-") {
+        Duration::from_secs(if cmd.source.starts_with("ia-poster:") {
+            14
+        } else {
+            4
+        }),
+        locks[if preview && cmd.source.starts_with("ia-poster:") {
+            3
+        } else if preview && cmd.source.starts_with("ia-") {
             2
         } else {
             usize::from(preview)
@@ -292,6 +298,7 @@ pub async fn worker() -> Result<()> {
         tokio::sync::Semaphore::new(1),
         tokio::sync::Semaphore::new(1),
         tokio::sync::Semaphore::new(3),
+        tokio::sync::Semaphore::new(8),
     ]);
     loop {
         let (conn, _) = listener.accept().await?;

@@ -19,6 +19,8 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/api/catalog", post(search))
         .route("/api/discover", post(online::endpoint))
+        .route("/api/browse", post(online::wall::endpoint))
+        .route("/api/poster/{id}", get(online::wall::poster))
 }
 async fn search(State(s): State<App>, h: HeaderMap, Json(input): Json<Search>) -> Api {
     requester(&s, &h).await?;
@@ -324,6 +326,14 @@ pub(super) async fn serve(
     base: &FsPath,
     limit: u64,
 ) -> Checked<()> {
+    if let Some(data) = cmd.source.strip_prefix("ia-browse:") {
+        ensure!(cmd.job.is_empty());
+        return send(conn, &online::wall::page(data).await?).await;
+    }
+    if let Some(id) = cmd.source.strip_prefix("ia-poster:") {
+        ensure!(cmd.job.is_empty());
+        return send(conn, &online::wall::image(id).await?).await;
+    }
     if let Some(data) = cmd.source.strip_prefix("ia-online:") {
         ensure!(cmd.job.is_empty());
         return send(conn, &online::resolve(data).await?).await;

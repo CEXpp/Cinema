@@ -170,27 +170,31 @@ fn torrent(
     })
 }
 fn movies(v: &Value, id: &str) -> Vec<Release> {
-    let mut out = Vec::new();
-    for m in v["data"]["movies"]
+    v["data"]["movies"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|m| m["imdb_code"] == id)
-    {
-        for f in m["torrents"].as_array().into_iter().flatten() {
-            let name = format!(
-                "{} · {} {} {} {}",
-                label(&m["title_long"]),
-                label(&f["quality"]),
-                label(&f["type"]),
-                label(&f["video_codec"]),
-                label(&f["audio_channels"])
-            );
-            if let Some(r) = torrent(&f["hash"], name, "YTS", &f["size_bytes"], &f["seeds"]) {
-                out.push(r)
-            }
+        .flat_map(movie_versions)
+        .collect()
+}
+fn movie_versions(m: &Value) -> Vec<Release> {
+    let mut out = Vec::new();
+    for f in m["torrents"].as_array().into_iter().flatten() {
+        let name = format!(
+            "{} · {} {} {} {}",
+            label(m.get("title_long").unwrap_or(&m["title"])),
+            label(&f["quality"]),
+            label(&f["type"]),
+            label(&f["video_codec"]),
+            label(&f["audio_channels"])
+        );
+        if let Some(mut r) = torrent(&f["hash"], name, "YTS", &f["size_bytes"], &f["seeds"]) {
+            r.quality = quality(&label(&f["quality"]));
+            out.push(r)
         }
     }
+
     out
 }
 fn normalize(s: &str) -> String {
@@ -359,16 +363,20 @@ async fn versions_for(c: &Client, q: &Lookup, title: &str) -> (Vec<Release>, boo
     (items, partial)
 }
 
-pub(super) async fn resolve(raw: &str) -> Checked<Value> {
-    let q: Lookup = serde_json::from_str(raw)?;
-    ensure!(q.valid());
-    let c = Client::builder()
+pub(super) mod wall;
+fn http() -> Checked<Client> {
+    Ok(Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .user_agent("Cinema/1.0 (personal media library)")
-        .build()?;
+        .build()?)
+}
+pub(super) async fn resolve(raw: &str) -> Checked<Value> {
+    let q: Lookup = serde_json::from_str(raw)?;
+    ensure!(q.valid());
+    let c = http()?;
     if q.id.is_empty() {
         return search(&c, &q).await;
     }

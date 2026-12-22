@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 import integration as jf
 
 
+sequence=[]
 class Worker(socketserver.StreamRequestHandler):
     def reply(self, data):
         self.wfile.write(json.dumps(data).encode() + b"\n")
@@ -25,6 +26,10 @@ class Worker(socketserver.StreamRequestHandler):
             args = json.loads(source[10:])
             assert not name and args["query"] == "材质" and args["kind"] == "series"
             return self.reply(dict(items=[dict(id="tt1234567", name="Fixture")]))
+        if not name and source.startswith("btih:"):
+            return self.reply(dict(hash=source[5:],raw=source,files=[["fixture.mp4",6]]))
+        if name and source.startswith("btih:"):
+            sequence.append(int(source[5:],16))
         if not name:
             return self.reply(dict(hash=source, raw=source, files=[["fixture.mp4", 6]]))
         folder = jf.root / "incoming" / name
@@ -38,7 +43,7 @@ class Worker(socketserver.StreamRequestHandler):
         path.write_bytes(b"123")
         if not complete.is_set():
             self.connection.settimeout(.08)
-            while True:
+            while not complete.is_set():
                 try:
                     if not self.connection.recv(1):
                         return
@@ -99,6 +104,38 @@ def idle(code):
     assert result.returncode == code, result.returncode
 
 
+def test_batch():
+    def order(i):
+        return dict(title=f"Film {i}", size=6, target="Movies", source=f"btih:{i:040x}",authorized=True)
+    assert not sequence
+    api("batch",[order(1),dict(order(2),authorized=False)],400)
+    api("batch",[order(1),order(1)],409)
+    api("batch",[order(1),dict(order(2),size=1<<60)],409)
+    api("batch",[dict(order(1),source="https://example.org")],400)
+    assert not sequence
+    complete.clear()
+    ids=api("batch",[order(i) for i in range(1,11)])['ids']
+    wait_for(ids[0],"running")
+    rows=api("jobs")["jobs"][:10]
+    assert [j["id"] for j in rows]==ids
+    assert [j["position"] for j in rows[1:]]==list(range(1,10))
+    assert len(sequence)<=1 and api("jobs")["disk"]["reserved"]>=54
+    complete.set()
+    for i,job in enumerate(ids,1):
+        wait_for(job, "imported")
+        assert (jf.root / f"library/Movies/Film {i}/fixture.mp4").read_bytes()==b"123456"
+    assert sequence==list(range(1,11)),sequence
+    small,next_job=api("batch",[dict(order(11),size=5),order(12)])['ids']
+    wait_for(small,"review")
+    wait_for(next_job,"imported")
+    assert sequence[-1]==12 and 11 not in sequence
+    api("jobs/"+small+"/resume",{},409)
+    api("jobs/"+small+"/approve",{})
+    wait_for(small,"imported")
+    assert sequence[-1]==11
+    print("Ten ordered selections imported; atomic rejection and oversize skip/review passed")
+
+
 def test():
     start()
     idle(0)
@@ -136,7 +173,8 @@ def test():
     series = "Fixture (2020) [imdbid-tt1234567]"
     for tag in ["S01E01", "S01E02", "S02"]:
         plan = api("preview", dict(source=tag))
-        job = api("jobs", dict(preview=plan["preview"], title=series+" "+tag,
+        display = "Alias [imdbid-tt1234567]" if tag == "S01E02" else series
+        job = api("jobs", dict(preview=plan["preview"], title=display+" "+tag,
                                target="Series", authorized=True))["id"]
         wait_for(job, "imported")
         folder = jf.root / "library/Series" / series / ("Season " + tag[1:3])
@@ -147,6 +185,7 @@ def test():
         plan = api("preview", dict(source=tag))
         api("jobs", dict(preview=plan["preview"], title=series+" "+tag,
                          target="Series", authorized=True), 409)
+    test_batch()
     print("Queue, idle gate, restart, cleanup, import and library matching passed")
 
 
