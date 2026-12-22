@@ -65,6 +65,28 @@ docker compose -f compose.yaml -f compose.clients.yaml up -d --wait
 
 从 [Jellyfin 客户端目录](https://jellyfin.org/downloads/clients/) 选择兼容设备的应用。服务器地址示例为 `https://play.example.com:8921`。电视需支持相应 Android TV 应用或使用兼容盒子。实际的 HDR、多声道、硬解和音轨能力需按设备验证。使用同一用户可共享 Jellyfin 的续播进度。家庭成员分别使用自己的账号。
 
+## 独立片库
+
+私人内容必须使用另一套账号、媒体路径、Jellyfin 配置、缓存和网络。此处的 Compose 文件单独部署，不能与家庭配置合并。独立实例使用本机回环端口 18920，仅通过 SSH 转发使用。独立媒体服务只有内部网络，默认关闭在线内容查找，未接入任何家庭入口。独立网页不提供点片、下载管理、家庭账号或回收站接口。
+
+```sh
+install -d -m 0700 /opt/cinema-vault /srv/cinema/vault
+install -d -m 0700 -o 10103 -g 10103 /srv/cinema/vault/config /srv/cinema/vault/cache
+install -d -m 2750 -o 10101 -g 10101 /srv/cinema/vault/library
+install -m 0600 compose.private.yaml /opt/cinema-vault/compose.yaml
+cd /opt/cinema-vault
+docker compose up -d vault-media
+docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(docker compose ps -q vault-media)"
+```
+
+使用 SSH 将本机临时端口转到上一步得到的容器内部地址的 8096 端口。在独立 Jellyfin 的初始化页面创建专用强密码，关闭音视频转码与重封装，隐藏账号。配置电影目录 `/srv/cinema/vault/library`，关闭所有联网元数据源，使用同目录海报、NFO、分类和标签。完成后关闭临时转发。在该目录执行 `docker compose up -d --wait`，然后通过 `ssh -N -L 127.0.0.1:18920:127.0.0.1:18920 user@host` 打开 [独立片库](http://127.0.0.1:18920)。确认独立账号和片库正常后，可在主机创建 `/opt/cinema-vault/.managed` 空文件，随家庭版本更新与回退独立网页。首次启用前请确认待回退镜像也支持独立模式。
+
+库内按编号搜索使用影片标题。可用 `python3 vault_index.py /srv/cinema/vault/library` 预览可识别文件数。加上 `--write --category "自定义分类" --tag "标签"` 才在同目录生成 NFO。脚本识别字母加数字的文件名，如 ABC_001，保留已有元数据并跳过链接。建议按子目录处理，确认 NFO 和海报可由组 10101 读取，再扫描媒体库。独立实例的配置和内容应单独加密备份。
+
+## 账号权限
+
+管理员在账号设置里单独给家人授权点片。重新登录或刷新页面后生效。普通成员只能看到自己发起的任务，无法操作下载队列、限速、回收站或其他成员。撤销授权会暂停其排队或运行中的任务。电视账号不能授权点片。新建账号默认关闭服务器转码，独立账号与家庭账号不能互用。
+
 ## 管理影片
 
 在影片详情选择移除，核对影片和大小后确认。回收站位于同一盘的 `family/.trash`，可从账号设置恢复。永久删除需输入片名，完成后才释放磁盘空间。操作前检查播放会话、文件类型、链接、名称和清单变化。包含多部视频、子目录、共享附属文件或未知文件的文件夹不支持在线移除。请不要同时从宿主机改动正在整理的目录。
@@ -85,7 +107,7 @@ docker compose -f compose.yaml -f compose.clients.yaml up -d --wait
 
 服务器从 GitHub 的公开 Releases 拉取镜像，不在 GitHub 存放服务器私钥。只有公开仓库使用此模式。镜像只含构建结果和运行时，不含服务器配置或用户媒体。保护仓库所有者的账号和 main 分支，具备发布权限的人员可以更新服务器代码。
 
-首次安装后，在服务器 `/opt/cinema` 中执行以下步骤。服务端脚本、数据库迁移、Compose、证书配置等变化需要额外核对，自动升级只切换 cinema 和 transfer 两个容器。
+首次安装后，在服务器 `/opt/cinema` 中执行以下步骤。服务端脚本、数据库迁移、Compose、证书配置等变化需要额外核对，自动升级默认只切换 cinema 和 transfer 两个容器，独立网页可按前述步骤加入。
 
 ```sh
 install -m 0750 cinema-release /usr/local/sbin/cinema-release

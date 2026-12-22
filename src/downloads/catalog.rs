@@ -18,7 +18,7 @@ pub(super) fn routes() -> Router<App> {
     Router::new().route("/api/catalog", post(search))
 }
 async fn search(State(s): State<App>, h: HeaderMap, Json(input): Json<Search>) -> Api {
-    s.admin(&h).await?;
+    requester(&s, &h).await?;
     let source = match (input.query, input.identifier) {
         (Some(q), None) if term(&q) => format!("ia-query:{q}"),
         (None, Some(i)) if identifier(&i) => format!("ia-show:{i}"),

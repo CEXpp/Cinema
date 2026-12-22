@@ -33,6 +33,7 @@ import Account from './Account.vue';
 import Player from './Player.vue';
 import Transfers from './Transfers.vue';
 
+const privateMode = ref(false);
 const user = ref<User>(),
   login = ref(''),
   password = ref(''),
@@ -79,6 +80,15 @@ const playback = ref<Playback>(),
   opening = ref(false);
 let seq = 0,
   timer = 0;
+async function loadResume() {
+  try {
+    return await api<Page>('items?kind=resume');
+  } catch {
+    await new Promise((r) => window.setTimeout(r, 650));
+    if (!user.value) return null;
+    return api<Page>('items?kind=resume').catch(() => null);
+  }
+}
 async function browse(more = false) {
   if (!user.value || tab.value === 'transfer') return;
   const token = ++seq;
@@ -95,9 +105,7 @@ async function browse(more = false) {
   try {
     const [p, r] = await Promise.all([
       api<Page>('items?' + params),
-      (isHome.value || inHistory.value) && !more
-        ? api<Page>('items?kind=resume').catch(() => null)
-        : null,
+      (isHome.value || inHistory.value) && !more ? loadResume() : null,
     ]);
     if (token !== seq) return;
     films.value = more ? films.value.concat(p.items) : p.items;
@@ -177,6 +185,11 @@ async function logout() {
 }
 onMounted(async () => {
   window.addEventListener('signedout', reset);
+  api<{ private: boolean }>('mode')
+    .then((m) => {
+      privateMode.value = m.private;
+    })
+    .catch(() => {});
   try {
     user.value = await api<User>('session');
     await browse();
@@ -293,8 +306,10 @@ function missing(e: Event) {
       <h1>今晚，看点什么？</h1>
     </div>
     <form @submit.prevent="signin" class="signin">
-      <h2>登录家庭影院</h2>
-      <p>使用你的 Jellyfin 账号，继续上次的观看。</p>
+      <h2>{{ privateMode ? '登录独立片库' : '登录家庭影院' }}</h2>
+      <p>
+        {{ privateMode ? '请使用独立片库的专用账号。' : '使用你的 Jellyfin 账号，继续上次的观看。' }}
+      </p>
       <label
         >账号<input
           v-model.trim="login"
@@ -332,7 +347,7 @@ function missing(e: Event) {
           <component :is="n.icon" />{{ n.name }}
         </button>
         <button
-          v-if="user.admin"
+          v-if="user.request"
           :aria-current="tab === 'transfer' ? 'page' : undefined"
           @click="go('transfer')"
         >
@@ -344,7 +359,7 @@ function missing(e: Event) {
           v-model="query"
           type="search"
           aria-label="搜索片库"
-          placeholder="搜索片库"
+          :placeholder="user.private ? '搜索片名或编号' : '搜索片库'"
           @focus="tab === 'transfer' && go('home')"
       /></label>
       <div class="userActions">
@@ -372,7 +387,7 @@ function missing(e: Event) {
       <div v-if="error" class="notice" role="alert">
         {{ error }} <button @click="browse()">重试</button>
       </div>
-      <Transfers v-if="tab === 'transfer' && user.admin" />
+      <Transfers v-if="tab === 'transfer' && user.request" :admin="user.admin" />
       <template v-else>
         <section v-if="isHome && hero" class="hero" :key="hero.id">
           <img v-if="hero.backdrop || hero.poster" :src="art(hero, true)" alt="" @error="missing" />

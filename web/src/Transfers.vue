@@ -2,6 +2,7 @@
 import { ref, onMounted, onUnmounted } from 'vue';
 import { api, errorText, size, clock } from './api';
 import Catalog from './Catalog.vue';
+defineProps<{ admin: boolean }>();
 type Limits = { down: number; up: number; peers: number };
 const limits = ref<Limits>();
 const saved = ref(false),
@@ -235,7 +236,7 @@ function command(j: Row, cmd: string) {
       <button type="button" @click="reset" :disabled="busy">放弃预览</button>
     </form>
     <p v-if="error" role="alert">{{ error }}</p>
-    <details v-if="limits" class="limits">
+    <details v-if="limits && admin" class="limits">
       <summary>下载与上传限速</summary>
       <form @submit.prevent="action(applyLimits)" @input="saved = false">
         <label
@@ -277,37 +278,39 @@ function command(j: Row, cmd: string) {
           >
         </p>
       </template>
-      <button
-        v-if="['running', 'queued'].includes(j.state)"
-        @click="command(j, 'pause')"
-        :disabled="busy"
-      >
-        暂停
-      </button>
-      <button
-        v-if="['paused', 'error', 'cancelled'].includes(j.state)"
-        @click="command(j, 'resume')"
-        :disabled="busy"
-      >
-        继续下载
-      </button>
-      <button
-        v-if="['paused', 'error', 'queued'].includes(j.state)"
-        @click="command(j, 'cancel')"
-        :disabled="busy"
-      >
-        取消并保留文件
-      </button>
-      <button v-if="j.state === 'cancelled'" :disabled="busy" @click="clearFiles(j)">
-        删除未完成文件
-      </button>
-      <button
-        v-if="['imported', 'removed', 'discarded'].includes(j.state)"
-        :disabled="busy"
-        @click="command(j, 'forget')"
-      >
-        仅移除记录
-      </button>
+      <template v-if="admin">
+        <button
+          v-if="['running', 'queued'].includes(j.state)"
+          @click="command(j, 'pause')"
+          :disabled="busy"
+        >
+          暂停
+        </button>
+        <button
+          v-if="['paused', 'error', 'cancelled'].includes(j.state)"
+          @click="command(j, 'resume')"
+          :disabled="busy"
+        >
+          继续下载
+        </button>
+        <button
+          v-if="['paused', 'error', 'queued'].includes(j.state)"
+          @click="command(j, 'cancel')"
+          :disabled="busy"
+        >
+          取消并保留文件
+        </button>
+        <button v-if="j.state === 'cancelled'" :disabled="busy" @click="clearFiles(j)">
+          删除未完成文件
+        </button>
+        <button
+          v-if="['imported', 'removed', 'discarded'].includes(j.state)"
+          :disabled="busy"
+          @click="command(j, 'forget')"
+        >
+          仅移除记录
+        </button>
+      </template>
     </div>
   </section>
 </template>

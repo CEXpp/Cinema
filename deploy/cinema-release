@@ -27,7 +27,11 @@ switch() {
   curl --noproxy '*' -fsS --max-time 12 "http://$app_ip:8080/healthz" | grep -qx ok || return 1
   curl --noproxy '*' -fsS --max-time 12 "http://$app_ip:8080/" | grep -q 'id="app"' || return 1
   curl --noproxy '*' -fsS --max-time 12 "http://$jf_ip:8096/health" | grep -qi healthy || return 1
-  [[ "$(curl --noproxy '*' -sS --max-time 12 -o /dev/null -w '%{http_code}' "http://$app_ip:8080/api/items")" == 401 ]]
+  [[ "$(curl --noproxy '*' -sS --max-time 12 -o /dev/null -w '%{http_code}' "http://$app_ip:8080/api/items")" == 401 ]] || return 1
+  if [[ -f /opt/cinema-vault/.managed ]]; then
+    CINEMA_IMAGE="$1" docker compose -f /opt/cinema-vault/compose.yaml up -d --pull never --no-deps --wait --wait-timeout 120 vault </dev/null || return 1
+    curl --noproxy '*' -fsS --max-time 10 http://127.0.0.1:18920/api/mode | grep -q '"private":true' || return 1
+  fi
 }
 if ! switch "cinema:$rev"; then
   if [[ -n "$previous" ]]; then switch cinema:previous; fi

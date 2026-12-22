@@ -2,7 +2,7 @@ use super::*;
 
 fn summary(user: &Value) -> Value {
     json!({"id":user["Id"],"name":user["Name"],"admin":user["Policy"]["IsAdministrator"]==true,
- "disabled":user["Policy"]["IsDisabled"]==true,"last":user["LastActivityDate"]})
+ "tv":user["Policy"]["EnableUserPreferenceAccess"]==false,"disabled":user["Policy"]["IsDisabled"]==true,"last":user["LastActivityDate"]})
 }
 fn family_policy(mut p: Value, television: bool) -> Result<Value> {
     if !p.is_object() || p["IsAdministrator"] == true {
@@ -40,12 +40,12 @@ fn family_policy(mut p: Value, television: bool) -> Result<Value> {
 async fn members(State(s): State<App>, h: HeaderMap) -> Api {
     let u = s.admin(&h).await?;
     let users = read(s.request(&u, Method::GET, "/Users")).await?;
-    let members: Vec<_> = users
-        .as_array()
-        .ok_or(UPSTREAM)?
-        .iter()
-        .map(summary)
-        .collect();
+    let mut members = Vec::new();
+    for info in users.as_array().ok_or(UPSTREAM)? {
+        let mut m = summary(info);
+        m["request"] = json!(downloads::allowed(&s, info).await?);
+        members.push(m)
+    }
     Ok(Json(json!(members)))
 }
 #[derive(Deserialize)]
@@ -109,11 +109,11 @@ async fn create(State(s): State<App>, h: HeaderMap, Json(m): Json<Member>) -> Ap
 }
 
 #[derive(Deserialize)]
-struct Password {
+pub(super) struct Password {
     current: String,
     new: String,
 }
-async fn password(
+pub(super) async fn password(
     State(s): State<App>,
     h: HeaderMap,
     Json(p): Json<Password>,
@@ -198,6 +198,7 @@ async fn access(
     )
     .await?;
     if c.disabled {
+        downloads::revoke(&s, &uid).await?;
         s.sessions
             .lock()
             .await
@@ -205,7 +206,7 @@ async fn access(
     }
     Ok(Json(summary(&other)))
 }
-async fn scan(State(s): State<App>, h: HeaderMap) -> Result<StatusCode> {
+pub(super) async fn scan(State(s): State<App>, h: HeaderMap) -> Result<StatusCode> {
     let u = s.admin(&h).await?;
     checked(s.request(&u, Method::POST, "/Library/Refresh")).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -214,8 +215,6 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/family", get(members).post(create))
         .route("/api/family/{uid}", post(access))
-        .route("/api/password", post(password))
-        .route("/api/scan", post(scan))
 }
 #[cfg(test)]
 mod tests {

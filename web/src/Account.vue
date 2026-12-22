@@ -2,7 +2,7 @@
 import { onMounted, ref } from 'vue';
 import { X, UserRound, Tv, ScanLine, LockKeyhole, UsersRound } from 'lucide-vue-next';
 import { api, errorText, size, type User } from './api';
-type Member = User & { id: string; disabled: boolean; last?: string };
+type Member = User & { id: string; tv?: boolean; disabled: boolean; last?: string };
 type BinEntry = { id: string; title: string; bytes: number; count: number };
 const trashed = ref<BinEntry[]>([]);
 async function bin() {
@@ -89,6 +89,12 @@ async function toggle(m: Member) {
   const disabled = !m.disabled;
   if (disabled && !window.confirm('暂停 ' + m.name + ' 的登录和播放权限？')) return;
   Object.assign(m, await api<Member>('family/' + m.id, { disabled }));
+  if (disabled) m.request = false;
+}
+async function grant(m: Member) {
+  const enabled = !m.request;
+  if (enabled && !window.confirm('允许 ' + m.name + ' 手动确认点片并占用家庭磁盘空间？')) return;
+  m.request = await api<boolean>('requesters/' + m.id, { enabled });
 }
 async function scan() {
   await api('scan', {});
@@ -118,11 +124,16 @@ onMounted(() => dialog.value?.showModal());
           <UserRound />
           <div>
             <strong>{{ props.user.name }}</strong
-            ><small>{{ user.admin ? '影院管理员' : '家庭账号' }} · 原画直放</small>
+            ><small
+              >{{ user.private ? '独立片库' : user.admin ? '影院管理员' : '家庭账号' }} · 原画直放</small
+            >
           </div>
         </div>
         <button class="option" @click="emit('history')"><ScanLine />观看记录</button>
         <button class="option" @click="go('password')"><LockKeyhole />修改密码</button>
+        <button v-if="user.private" class="option" @click="run(scan)" :disabled="busy">
+          <ScanLine />重新扫描片库
+        </button>
         <template v-if="user.admin">
           <button class="option" @click="run(family)" :disabled="busy">
             <UsersRound />管理家庭账号
@@ -151,6 +162,9 @@ onMounted(() => dialog.value?.showModal());
           <div>
             {{ m.name }}<small>{{ m.admin ? '管理员' : m.disabled ? '已停用' : '可观看' }}</small>
           </div>
+          <button v-if="!m.admin && !m.tv && !m.disabled" :disabled="busy" @click="run(() => grant(m))">
+            {{ m.request ? '收回点片' : '允许点片' }}
+          </button>
           <button v-if="!m.admin" :disabled="busy" @click="run(() => toggle(m))">
             {{ m.disabled ? '重新启用' : '停用' }}
           </button>
@@ -161,7 +175,9 @@ onMounted(() => dialog.value?.showModal());
             <button type="button" :aria-pressed="!tv" @click="tv = false"><UserRound />家人</button
             ><button type="button" :aria-pressed="tv" @click="tv = true"><Tv />客厅电视</button>
           </div>
-          <p>独立收藏和续播。无法点片、删除影片或转码。{{ tv ? '电视账号同时限制偏好设置。' : '' }}</p>
+          <p>
+            独立收藏和续播。默认仅观看。家人可单独授权点片。{{ tv ? '电视账号同时限制偏好设置。' : '' }}
+          </p>
           <label
             >名称<input v-model="name" required autocomplete="off" placeholder="中文、字母或数字"
           /></label>

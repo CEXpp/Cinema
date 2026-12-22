@@ -244,10 +244,12 @@ function unload() {
 async function exit() {
   if (ending) return;
   video.value?.pause();
+  // Skip any queued progress snapshots. The stop event contains the final position.
+  epoch++;
   const done = notify('stop');
   ending = true;
   if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
-  await Promise.race([done, new Promise((r) => setTimeout(r, 1500))]);
+  await Promise.race([done, new Promise((r) => setTimeout(r, 4000))]);
   close('exit');
 }
 onMounted(() => {

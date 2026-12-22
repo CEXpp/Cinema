@@ -235,7 +235,9 @@ impl Queue {
     UPDATE jobs SET state='paused' WHERE state IN ('running','queued','stopping');
     CREATE TABLE IF NOT EXISTS limits(id INTEGER PRIMARY KEY CHECK(id=1),down INTEGER,up INTEGER,peers INTEGER);
     INSERT OR IGNORE INTO limits VALUES(1,5120,512,32);
-    PRAGMA user_version=2; COMMIT;")?;
+    CREATE TABLE IF NOT EXISTS requesters(uid TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS job_owners(job TEXT PRIMARY KEY,uid TEXT NOT NULL);
+    PRAGMA user_version=3; COMMIT;")?;
         Ok(Some(Self {
             socket,
             base,
@@ -287,23 +289,98 @@ impl Queue {
 fn queue(s: &Server) -> Result<&Queue> {
     s.jobs.as_ref().ok_or(DENIED)
 }
+fn eligible(info: &Value) -> bool {
+    let p = &info["Policy"];
+    p["IsAdministrator"] == false
+        && p["IsDisabled"] != true
+        && p["EnableUserPreferenceAccess"] == true
+        && p["EnableMediaPlayback"] == true
+        && p["EnableAllFolders"] == true
+}
+pub async fn allowed(s: &Server, info: &Value) -> Result<bool> {
+    let Some(q) = s.jobs.as_ref() else {
+        return Ok(false);
+    };
+    if info["Policy"]["IsAdministrator"] == true {
+        return Ok(true);
+    }
+    if !eligible(info) {
+        return Ok(false);
+    }
+    let uid = key(info["Id"].as_str().ok_or(UPSTREAM)?)?;
+    Ok(q.store.lock().await.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM requesters WHERE uid=?1)",
+        [uid],
+        |r| r.get(0),
+    )?)
+}
+async fn requester(s: &Server, h: &HeaderMap) -> Result<(User, bool)> {
+    let u = s.user(h).await?;
+    let info = s.verify(&u).await?;
+    if !allowed(s, &info).await? {
+        return Err(DENIED);
+    }
+    Ok((u, info["Policy"]["IsAdministrator"] == true))
+}
+#[derive(Deserialize)]
+struct Grant {
+    enabled: bool,
+}
+async fn grant(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path(uid): Path<String>,
+    Json(g): Json<Grant>,
+) -> Api {
+    let u = s.admin(&h).await?;
+    if key(&uid)? == u.id {
+        return Err(DENIED);
+    }
+    let q = queue(&s)?;
+    if g.enabled {
+        let info = read(s.request(&u, Method::GET, &format!("/Users/{uid}"))).await?;
+        if info["Id"] != uid || !eligible(&info) {
+            return Err(DENIED);
+        }
+        q.store
+            .lock()
+            .await
+            .db
+            .execute("INSERT OR IGNORE INTO requesters(uid) VALUES(?1)", [uid])?;
+    } else {
+        revoke(s.as_ref(), &uid).await?;
+    }
+    Ok(Json(json!(g.enabled)))
+}
+pub async fn revoke(s: &Server, uid: &str) -> Result<()> {
+    if let Some(q) = &s.jobs {
+        let mut st = q.store.lock().await;
+        st.previews.retain(|_, v| v.owner != uid);
+        let tx = st.db.transaction()?;
+        tx.execute("DELETE FROM requesters WHERE uid=?1", [uid])?;
+        tx.execute("UPDATE jobs SET state=CASE WHEN state='queued' THEN 'paused' ELSE 'stopping' END WHERE state IN ('queued','running') AND id IN (SELECT job FROM job_owners WHERE uid=?1)",[uid])?;
+        tx.commit()?;
+    }
+    Ok(())
+}
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/jobs", get(list).post(confirm))
         .route("/api/preview", post(preview))
         .route("/api/limits", post(save_limits))
+        .route("/api/requesters/{uid}", post(grant))
         .route("/api/discard/{job}", post(discard))
         .merge(catalog::routes())
         .route("/api/jobs/{job}/{action}", post(control))
 }
 async fn list(State(s): State<App>, h: HeaderMap) -> Api {
-    s.admin(&h).await?;
+    let (u, admin) = requester(&s, &h).await?;
     let q = queue(&s)?;
     let state = q.store.lock().await;
     let mut sql = state.db.prepare(
-        "SELECT id,title,size,state,target FROM jobs WHERE state!='archived' ORDER BY rowid DESC",
+        "SELECT id,title,size,state,target FROM jobs WHERE state!='archived' AND (?1 OR id IN (SELECT job FROM job_owners WHERE uid=?2)) ORDER BY rowid DESC",
     )?;
-    let rows=sql.query_map([],|r|{
+    let rows=sql.query_map(params![admin,u.id],|r|{
   let job:String=r.get(0)?;
   Ok(json!({"id":job,"title":r.get::<_,String>(1)?,"size":r.get::<_,u64>(2)?,"state":r.get::<_,String>(3)?,"target":r.get::<_,String>(4)?,"progress":state.progress.get(&job)}))
  })?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -316,7 +393,7 @@ struct Input {
     source: String,
 }
 async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -> Api {
-    let user = s.admin(&h).await?;
+    let (user, _) = requester(&s, &h).await?;
     let q = queue(&s)?;
     let mut r = q
         .connect(Command {
@@ -359,7 +436,7 @@ struct Confirmation {
     authorized: bool,
 }
 async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>) -> Api {
-    let u = s.admin(&h).await?;
+    let (u, admin) = requester(&s, &h).await?;
     let q = queue(&s)?;
     if !c.authorized || !matches!(c.target.as_str(), "Movies" | "Series") || !valid_name(&c.title) {
         return Err(INVALID);
@@ -385,13 +462,30 @@ async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>
     }
     q.fit(&st, &job, p)?;
     let raw = serde_json::to_string(p).map_err(|_| TRANSFER)?;
-    let count = st.db.execute(
+    let hash = p.hash.clone();
+    let total = p.total();
+    let tx = st.db.transaction()?;
+    if !admin
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM requesters WHERE uid=?1)",
+            [&u.id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(DENIED);
+    }
+    let count = tx.execute(
         "INSERT OR IGNORE INTO jobs VALUES(?1,?2,?3,?4,?5,?6,'queued',?7)",
-        params![job, p.hash, c.title, c.target, p.total(), raw, run],
+        params![job, hash, c.title, c.target, total, raw, run],
     )?;
     if count == 0 {
         return Err(STALE);
     }
+    tx.execute(
+        "INSERT INTO job_owners(job,uid) VALUES(?1,?2)",
+        params![job, u.id],
+    )?;
+    tx.commit()?;
     st.previews.remove(&c.preview);
     tokio::spawn(execute(s.clone(), job.clone(), run, u));
     Ok(Json(json!({"id":job})))

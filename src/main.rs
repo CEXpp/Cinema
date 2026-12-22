@@ -53,6 +53,7 @@ struct Server {
     sessions: Mutex<HashMap<String, User>>,
     attempts: Mutex<Vec<Instant>>,
     media: PathBuf,
+    private: bool,
     jobs: Option<downloads::Queue>,
     removals: Mutex<HashMap<String, trash::Ticket>>,
     recycle: Mutex<()>,
@@ -75,13 +76,18 @@ fn key(s: &str) -> Result<&str> {
         Err(INVALID)
     }
 }
-fn cookie(headers: &HeaderMap) -> Result<&str> {
+fn cookie(headers: &HeaderMap, private: bool) -> Result<&str> {
     headers
         .get(header::COOKIE)
         .and_then(|h| h.to_str().ok())
         .and_then(|s| {
-            s.split(';')
-                .find_map(|p| p.trim().strip_prefix("cinema_session="))
+            s.split(';').find_map(|p| {
+                p.trim().strip_prefix(if private {
+                    "vault_session="
+                } else {
+                    "cinema_session="
+                })
+            })
         })
         .ok_or(LOGIN)
 }
@@ -99,7 +105,7 @@ impl Server {
     async fn user(&self, h: &HeaderMap) -> Result<User> {
         let mut sessions = self.sessions.lock().await;
         sessions.retain(|_, u| u.expires > Instant::now());
-        sessions.get(cookie(h)?).cloned().ok_or(LOGIN)
+        sessions.get(cookie(h, self.private)?).cloned().ok_or(LOGIN)
     }
     fn request(&self, u: &User, m: Method, path: &str) -> RequestBuilder {
         self.client
@@ -184,13 +190,18 @@ async fn sign_in(State(s): State<App>, Json(payload): Json<Login>) -> Result<Res
         expires: Instant::now() + Duration::from_secs(43200),
     };
     let sid = id();
-    let out = json!({"name":u.name,"admin":data["User"]["Policy"]["IsAdministrator"]==true && s.jobs.is_some()});
+    let out = json!({"name":u.name,"private":s.private,"request":downloads::allowed(&s,&data["User"]).await?,"admin":data["User"]["Policy"]["IsAdministrator"]==true && s.jobs.is_some()});
     let mut sessions = s.sessions.lock().await;
     sessions.retain(|_, u| u.expires > Instant::now());
     if sessions.len() >= 256 {
         return Err(Fault(StatusCode::SERVICE_UNAVAILABLE, "会话数量已达上限"));
     }
     sessions.insert(sid.clone(), u);
+    let name = if s.private {
+        "vault_session"
+    } else {
+        "cinema_session"
+    };
     let secure = if s.origin.starts_with("https://") {
         "; Secure"
     } else {
@@ -199,9 +210,7 @@ async fn sign_in(State(s): State<App>, Json(payload): Json<Login>) -> Result<Res
     Ok((
         [(
             header::SET_COOKIE,
-            format!(
-                "cinema_session={sid}; Max-Age=43200; Path=/; HttpOnly; SameSite=Strict{secure}"
-            ),
+            format!("{name}={sid}; Max-Age=43200; Path=/; HttpOnly; SameSite=Strict{secure}"),
         )],
         Json(out),
     )
@@ -211,18 +220,27 @@ async fn me(State(s): State<App>, h: HeaderMap) -> Api {
     let u = s.user(&h).await?;
     let info = s.verify(&u).await?;
     Ok(Json(
-        json!({"name":u.name,"admin":info["Policy"]["IsAdministrator"]==true && s.jobs.is_some()}),
+        json!({"name":u.name,"private":s.private,"request":downloads::allowed(&s,&info).await?,"admin":info["Policy"]["IsAdministrator"]==true && s.jobs.is_some()}),
     ))
 }
 async fn sign_out(State(s): State<App>, h: HeaderMap) -> impl IntoResponse {
-    let old = { s.sessions.lock().await.remove(cookie(&h).unwrap_or("")) };
+    let old = {
+        s.sessions
+            .lock()
+            .await
+            .remove(cookie(&h, s.private).unwrap_or(""))
+    };
     if let Some(u) = old {
         let _ = checked(s.request(&u, Method::POST, "/Sessions/Logout")).await;
     }
     (
         [(
             header::SET_COOKIE,
-            "cinema_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
+            if s.private {
+                "vault_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
+            } else {
+                "cinema_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
+            },
         )],
         StatusCode::NO_CONTENT,
     )
@@ -273,7 +291,12 @@ async fn guard(State(s): State<App>, req: Request, next: Next) -> Response {
     resp
 }
 fn router(state: App) -> Router {
-    Router::new()
+    let private = state.private;
+    let core = Router::new()
+        .route(
+            "/api/mode",
+            get(move || async move { Json(json!({"private":private})) }),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/session", get(me).post(sign_in).delete(sign_out))
         .route("/api/items", get(media::items))
@@ -284,9 +307,16 @@ fn router(state: App) -> Router {
         .route("/api/sub/{item}/{source}/{index}", get(media::subtitle))
         .route("/api/events/{item}", post(media::report))
         .route("/api/genres", get(media::genres))
-        .merge(family::routes())
-        .merge(trash::routes())
-        .merge(downloads::routes())
+        .route("/api/password", post(family::password))
+        .route("/api/scan", post(family::scan));
+    let routes = if private {
+        core
+    } else {
+        core.merge(family::routes())
+            .merge(trash::routes())
+            .merge(downloads::routes())
+    };
+    routes
         .fallback(files)
         .layer(DefaultBodyLimit::max(4_000_000))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -321,6 +351,17 @@ async fn main() -> anyhow::Result<()> {
     let media = PathBuf::from(
         env::var("CINEMA_MEDIA_ROOT").unwrap_or_else(|_| "/srv/cinema/family".into()),
     );
+    let private = env::var("CINEMA_PRIVATE").as_deref() == Ok("true");
+    if private {
+        anyhow::ensure!(
+            env::var_os("CINEMA_STATE_DIR").is_none()
+                && env::var_os("CINEMA_TRANSFER_SOCKET").is_none()
+                && env::var_os("CINEMA_JELLYFIN_URL").is_some()
+                && media == std::path::Path::new("/srv/cinema/vault")
+                && origin == "http://127.0.0.1:18920",
+            "private deployment requires isolated mounts, a separate upstream and loopback"
+        );
+    }
     let jobs = downloads::Queue::open(&media)?;
     let server = Arc::new(Server {
         client: Client::builder()
@@ -338,6 +379,7 @@ async fn main() -> anyhow::Result<()> {
         recycle: Mutex::default(),
         sessions: Mutex::default(),
         media,
+        private,
         jobs,
     });
     let listener = tokio::net::TcpListener::bind(listen).await?;

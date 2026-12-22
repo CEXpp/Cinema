@@ -50,6 +50,8 @@ jobs:
           docker compose --env-file .env.example -f compose.yaml -f compose.clients.yaml config --quiet
           docker compose --env-file .env.example -f compose.yaml -f compose.https.yaml config --quiet
           docker compose --env-file .env.example -f compose.yaml -f compose.multidevice.yaml config --quiet
+          docker compose -f compose.private.yaml config --quiet
+          python3 -B ../tests/vault.py
           bash -n cinema-release
           python3 ../tests/update.py
   verify:

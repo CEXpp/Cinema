@@ -1,0 +1,61 @@
+# Deploy as its own project. Never merge this file with the family stack.
+name: cinema-vault
+services:
+  vault:
+    image: "${CINEMA_IMAGE:-cinema:local}"
+    pull_policy: never
+    user: "10101:10101"
+    init: true
+    command: ["serve"]
+    read_only: true
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+    environment:
+      CINEMA_PRIVATE: "true"
+      CINEMA_LISTEN: "0.0.0.0:8080"
+      CINEMA_ORIGIN: "http://127.0.0.1:18920"
+      CINEMA_JELLYFIN_URL: "http://vault-media:8096"
+      CINEMA_MEDIA_ROOT: /srv/cinema/vault
+    volumes:
+      - type: bind
+        source: /srv/cinema/vault/library
+        target: /srv/cinema/vault/library
+        read_only: true
+        bind: {create_host_path: false}
+    ports:
+      - "127.0.0.1:18920:8080/tcp"
+    networks: [local, sealed]
+    depends_on: [vault-media]
+    healthcheck:
+      test: ["CMD", "cinema", "health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+  vault-media:
+    image: "${JELLYFIN_IMAGE:-jellyfin/jellyfin:12.4}"
+    user: "10103:10103"
+    group_add: ["10101"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    networks: [sealed]
+    volumes:
+      - type: bind
+        source: /srv/cinema/vault/config
+        target: /config
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/cinema/vault/cache
+        target: /cache
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/cinema/vault/library
+        target: /srv/cinema/vault/library
+        read_only: true
+        bind: {create_host_path: false}
+networks:
+  local: {}
+  sealed:
+    internal: true
