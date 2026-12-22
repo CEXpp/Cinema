@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod downloads;
+mod family;
 mod media;
 
 type App = Arc<Server>;
@@ -279,6 +280,8 @@ fn router(state: App) -> Router {
         .route("/api/file/{item}/{source}", get(media::stream))
         .route("/api/sub/{item}/{source}/{index}", get(media::subtitle))
         .route("/api/events/{item}", post(media::report))
+        .route("/api/genres", get(media::genres))
+        .merge(family::routes())
         .merge(downloads::routes())
         .fallback(files)
         .layer(DefaultBodyLimit::max(4_000_000))

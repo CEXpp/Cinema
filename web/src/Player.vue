@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, ref, computed } from 'vue';
+import { onMounted, onBeforeUnmount, ref, computed, watch } from 'vue';
 import {
   ArrowLeft,
   Play,
@@ -116,7 +116,8 @@ function key(e: KeyboardEvent) {
     return;
   const v = video.value;
   if (!v) return;
-  if (e.key === ' ' && e.target instanceof HTMLButtonElement) return;
+  if (e.key === ' ' && e.target instanceof HTMLButtonElement && e.target.matches(':focus-visible'))
+    return;
   switch (e.key.toLowerCase()) {
     case 'escape':
       if (settings.value) settings.value = false;
@@ -150,6 +151,21 @@ function key(e: KeyboardEvent) {
   controls();
   e.preventDefault();
 }
+function setLines() {
+  const cueList = video.value?.textTracks[0]?.activeCues;
+  if (!cueList) return;
+  for (let i = 0; i < cueList.length; i++) {
+    const cue = cueList[i];
+    if (cue instanceof VTTCue) {
+      cue.snapToLines = false;
+      cue.line = visible.value
+        ? Math.max(35, Math.min(80, 95 - 12500 / (video.value?.clientHeight || 600)))
+        : 92;
+      cue.lineAlign = 'end';
+    }
+  }
+}
+watch(visible, setLines);
 function failedSub() {
   msg.value = '字幕读取失败，可尝试选择电脑里的 SRT / VTT 文件';
 }
@@ -236,7 +252,9 @@ async function exit() {
 }
 onMounted(() => {
   root.value?.showModal();
+  root.value?.focus();
   window.addEventListener('keydown', key);
+  window.addEventListener('resize', setLines);
   document.addEventListener('visibilitychange', background);
   window.addEventListener('pagehide', unload);
   timer = window.setInterval(() => {
@@ -248,6 +266,7 @@ onBeforeUnmount(() => {
   clearTimeout(hide);
   generation++;
   window.removeEventListener('keydown', key);
+  window.removeEventListener('resize', setLines);
   document.removeEventListener('visibilitychange', background);
   window.removeEventListener('pagehide', unload);
   if (track.value) URL.revokeObjectURL(track.value);
@@ -257,6 +276,7 @@ onBeforeUnmount(() => {
 <template>
   <dialog
     ref="root"
+    tabindex="-1"
     class="player"
     :class="{ hiddenControls: !visible }"
     @pointermove="controls"
@@ -294,6 +314,8 @@ onBeforeUnmount(() => {
           kind="subtitles"
           label="字幕"
           default
+          @load="setLines"
+          @cuechange="setLines"
           @error="failedSub"
         />
       </video>
@@ -314,8 +336,12 @@ onBeforeUnmount(() => {
       <div v-if="settings" class="settings">
         <strong>播放设置</strong>
         <p>
-          {{ source.container?.toUpperCase() }} · {{ source.codec?.toUpperCase() }} ·
-          {{ source.height }}p · {{ size(source.size) }}
+          {{
+            source.container?.split(',').includes('mp4')
+              ? 'MP4'
+              : source.container?.split(',')[0]?.toUpperCase()
+          }}
+          · {{ source.codec?.toUpperCase() }} · {{ source.height }}p · {{ size(source.size) }}
         </p>
         <label v-if="sources.length > 1"
           >影片版本<select

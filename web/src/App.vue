@@ -10,7 +10,7 @@ import {
   Search,
   LogOut,
   X,
-  Plus,
+  SlidersHorizontal,
   Check,
   Download,
   Star,
@@ -26,8 +26,10 @@ import {
   title,
   percent,
   clock,
+  size,
   errorText,
 } from './api';
+import Account from './Account.vue';
 import Player from './Player.vue';
 import Transfers from './Transfers.vue';
 
@@ -43,19 +45,30 @@ const nav = [
   { id: 'series', name: '剧集', icon: Tv },
   { id: 'favorites', name: '收藏', icon: Heart },
 ];
+const profile = ref(false),
+  genres = ref<string[]>([]),
+  genre = ref(''),
+  sort = ref('recent'),
+  watched = ref(''),
+  year = ref(''),
+  filterOpen = ref(false);
+const years = Array.from({ length: 128 }, (_, i) => new Date().getFullYear() + 1 - i);
 const tab = ref('home'),
   query = ref(''),
   films = ref<Film[]>([]),
   resume = ref<Film[]>([]),
   total = ref(0);
 const hero = computed(() => resume.value[0] || films.value[0]);
+const inHistory = computed(() => tab.value === 'history');
 const isHome = computed(() => tab.value === 'home' && !query.value.trim());
 const heading = computed(() =>
   query.value.trim()
     ? '搜索结果'
     : isHome.value
       ? '最近入库'
-      : nav.find((n) => n.id === tab.value)?.name,
+      : inHistory.value
+        ? '已看完'
+        : nav.find((n) => n.id === tab.value)?.name,
 );
 const modal = ref<HTMLDialogElement>(),
   detail = ref<Film>(),
@@ -74,12 +87,17 @@ async function browse(more = false) {
   const params = new URLSearchParams({
     kind: tab.value,
     q: query.value.trim(),
+    ...(!isHome.value && !inHistory.value
+      ? { genre: genre.value, sort: sort.value, watched: watched.value, year: year.value }
+      : {}),
     start: String(more ? films.value.length : 0),
   });
   try {
     const [p, r] = await Promise.all([
       api<Page>('items?' + params),
-      isHome.value && !more ? api<Page>('items?kind=resume') : null,
+      (isHome.value || inHistory.value) && !more
+        ? api<Page>('items?kind=resume').catch(() => null)
+        : null,
     ]);
     if (token !== seq) return;
     films.value = more ? films.value.concat(p.items) : p.items;
@@ -91,7 +109,22 @@ async function browse(more = false) {
     if (token === seq) loading.value = false;
   }
 }
-watch([tab, query], () => {
+watch(user, (value) => {
+  genres.value = [];
+  if (value)
+    api<string[]>('genres')
+      .then((g) => {
+        if (value === user.value) genres.value = g;
+      })
+      .catch(() => {});
+});
+function clearFilters() {
+  genre.value = '';
+  sort.value = 'recent';
+  year.value = '';
+  watched.value = '';
+}
+watch([tab, query, genre, sort, watched, year], () => {
   ++seq;
   clearTimeout(timer);
   films.value = [];
@@ -100,6 +133,9 @@ watch([tab, query], () => {
   timer = window.setTimeout(() => browse(), query.value ? 240 : 0);
 });
 function go(id: string) {
+  filterOpen.value = false;
+  clearFilters();
+  profile.value = false;
   tab.value = id;
   query.value = '';
   window.scrollTo(0, 0);
@@ -119,6 +155,11 @@ async function signin() {
 }
 function reset() {
   seq++;
+  modal.value?.close();
+  profile.value = false;
+  genres.value = [];
+  login.value = '';
+  password.value = '';
   user.value = undefined;
   detail.value = undefined;
   playback.value = undefined;
@@ -272,11 +313,27 @@ function missing(e: Event) {
           placeholder="搜索片库"
           @focus="tab === 'transfer' && go('home')"
       /></label>
-      <button class="account" :title="user.name + ' · 退出登录'" aria-label="退出登录" @click="logout">
-        <span>{{ user.name.slice(0, 1) }}</span
-        ><LogOut />
-      </button>
+      <div class="userActions">
+        <button
+          class="account"
+          :title="user.name + ' · 我的影院'"
+          aria-label="账号设置"
+          @click="profile = true"
+        >
+          <span>{{ user.name.slice(0, 1) }}</span>
+        </button>
+        <button class="signout" title="退出登录" aria-label="退出登录" @click="logout">
+          <LogOut />
+        </button>
+      </div>
     </header>
+    <Account
+      v-if="profile"
+      :user="user"
+      @close="profile = false"
+      @signedout="reset"
+      @history="go('history')"
+    />
     <main>
       <div v-if="error" class="notice" role="alert">
         {{ error }} <button @click="browse()">重试</button>
@@ -309,8 +366,11 @@ function missing(e: Event) {
             </div>
           </div>
         </section>
-        <section v-if="isHome && resume.length" class="shelf">
-          <h2>继续观看</h2>
+        <section v-if="(isHome || inHistory) && resume.length" class="shelf">
+          <div class="section-head">
+            <h2>继续观看</h2>
+            <button v-if="!inHistory" @click="go('history')">观看记录 <ArrowRight /></button>
+          </div>
           <div class="strip">
             <button class="tile wide" v-for="f in resume" :key="f.id" @click="play(f)">
               <span class="cover"
@@ -327,9 +387,44 @@ function missing(e: Event) {
           </div>
         </section>
         <section class="shelf">
-          <h2>
-            {{ heading }} <span v-if="total">{{ total }}</span>
-          </h2>
+          <div class="section-head">
+            <h2>
+              {{ heading }}<span v-if="total">{{ total }}</span>
+            </h2>
+            <button
+              v-if="!isHome && !inHistory"
+              :aria-expanded="filterOpen"
+              @click="filterOpen = !filterOpen"
+            >
+              <SlidersHorizontal /> 筛选与排序
+              {{ genre || year || watched || sort !== 'recent' ? '· 已启用' : '' }}
+            </button>
+            <button v-if="inHistory" @click="go('home')">返回首页</button>
+          </div>
+          <div v-if="!isHome && !inHistory && filterOpen" class="filters">
+            <select v-model="sort" aria-label="排序">
+              <option value="recent">最近入库</option>
+              <option value="popular">播放次数</option>
+              <option value="rating">评分优先</option>
+              <option value="year">上映年份</option>
+              <option value="duration">片长优先</option>
+              <option value="title">按名称排序</option>
+            </select>
+            <select v-model="genre" aria-label="类型">
+              <option value="">全部类型</option>
+              <option v-for="g in genres" :key="g">{{ g }}</option>
+            </select>
+            <select v-model="year" aria-label="年份">
+              <option value="">全部年份</option>
+              <option v-for="y in years" :key="y" :value="String(y)">{{ y }}</option>
+            </select>
+            <select v-model="watched" aria-label="观看状态">
+              <option value="">观看状态</option>
+              <option value="no">未看完</option>
+              <option value="yes">已看完</option>
+            </select>
+            <button @click="clearFilters">重置</button>
+          </div>
           <div class="grid">
             <button class="tile" v-for="f in films" :key="f.id" @click="show(f)">
               <span class="cover"
@@ -360,9 +455,13 @@ function missing(e: Event) {
             {{
               query
                 ? '没有匹配的影片'
-                : tab === 'favorites'
-                  ? '在影片详情页点亮爱心，即可收藏。'
-                  : '这里还没有影片，请检查媒体库和账号权限。'
+                : inHistory
+                  ? '看完的影片会显示在这里。'
+                  : genre || year || watched
+                    ? '没有符合条件的影片，请调整筛选条件。'
+                    : tab === 'favorites'
+                      ? '在影片详情页点亮爱心，即可收藏。'
+                      : '这里还没有影片，请检查媒体库和账号权限。'
             }}
           </p>
         </section>
@@ -398,6 +497,16 @@ function missing(e: Event) {
             </button>
           </div>
           <p>{{ detail.overview }}</p>
+          <div class="facts">
+            <span v-if="detail.height">{{ detail.height }}p</span>
+            <span v-if="detail.codec">{{ detail.codec.toUpperCase() }}</span>
+            <span v-if="detail.size">{{ size(detail.size) }}</span>
+            <span v-if="detail.duration">{{ clock(detail.duration) }}</span>
+            <span v-if="detail.created">入库 {{ detail.created.slice(0, 10) }}</span>
+            <span v-if="detail.lastPlayed">上次观看 {{ detail.lastPlayed.slice(0, 10) }}</span>
+          </div>
+          <p v-if="detail.cast?.length">主演　{{ detail.cast.join(' · ') }}</p>
+          <p v-if="detail.tags?.length">{{ detail.tags.join(' · ') }}</p>
           <p v-if="modalError" role="alert">{{ modalError }}</p>
           <button class="episode" v-for="e in episodes" :key="e.id" @click="play(e)">
             <Play />{{ title(e) }}<span>{{ clock(e.position) }}</span>
@@ -416,3 +525,57 @@ function missing(e: Event) {
     />
   </template>
 </template>
+<style scoped>
+.userActions,
+.section-head,
+.filters,
+.facts {
+  display: flex;
+  align-items: center;
+}
+.userActions {
+  gap: 0;
+}
+.signout,
+.section-head button {
+  color: var(--muted);
+}
+.section-head {
+  justify-content: space-between;
+  gap: 12px;
+}
+.section-head button {
+  font-size: 14px;
+}
+.filters {
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 14px 0 24px;
+}
+.filters select {
+  flex: 1 1 135px;
+  width: auto;
+  max-width: 220px;
+}
+.facts {
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  color: var(--accent);
+  font-size: 14px;
+}
+@media (max-width: 760px) {
+  .signout {
+    padding: 0;
+    min-width: 30px;
+  }
+  .signout svg {
+    width: 16px;
+  }
+  .userActions {
+    gap: 2px;
+  }
+  .filters select {
+    max-width: none;
+  }
+}
+</style>

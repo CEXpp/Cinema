@@ -8,10 +8,28 @@ pub struct Filter {
     q: String,
     parent: String,
     start: u32,
+    sort: String,
+    genre: String,
+    year: String,
+    watched: String,
 }
 
 fn card(v: &Value) -> Value {
-    json!({"id":v["Id"],"title":v["Name"],"original":v["OriginalTitle"],"year":v["ProductionYear"],"rating":v["CommunityRating"],
+    let cast: Vec<_> = v["People"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| x["Type"] == "Actor")
+        .filter_map(|x| x["Name"].as_str())
+        .take(8)
+        .collect();
+    let m = &v["MediaSources"][0];
+    let video = m["MediaStreams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|x| x["Type"] == "Video");
+    json!({"cast":cast,"size":m["Size"],"height":video.map(|t|&t["Height"]),"codec":video.map(|t|&t["Codec"]),"created":v["DateCreated"],"lastPlayed":v["UserData"]["LastPlayedDate"],"tags":v["Tags"],"id":v["Id"],"title":v["Name"],"original":v["OriginalTitle"],"year":v["ProductionYear"],"rating":v["CommunityRating"],
  "type":v["Type"],"series":v["SeriesName"],"season":v["ParentIndexNumber"],"episode":v["IndexNumber"],
  "poster":v["ImageTags"]["Primary"].is_string(),"backdrop":v["BackdropImageTags"][0].is_string(),
  "overview":v["Overview"],"genres":v["Genres"],"duration":v["RunTimeTicks"].as_u64().unwrap_or(0)/10_000_000,
@@ -20,7 +38,7 @@ fn card(v: &Value) -> Value {
 }
 pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) -> Api {
     let u = s.user(&h).await?;
-    if f.q.len() > 240 {
+    if f.q.len() > 240 || f.genre.len() > 100 || f.genre.contains(['|', ',']) {
         return Err(INVALID);
     }
     let path = if f.kind == "resume" {
@@ -32,7 +50,10 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
         .request(&u, Method::GET, path)
         .query(&[("UserId", &u.id), ("StartIndex", &f.start.to_string())])
         .query(&[
-            ("Fields", "Overview,Genres,OriginalTitle"),
+            (
+                "Fields",
+                "Overview,Genres,OriginalTitle,People,DateCreated,MediaSources,Tags",
+            ),
             ("Limit", "48"),
             ("EnableUserData", "true"),
         ]);
@@ -45,12 +66,34 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
             "series" => "Series",
             "episodes" => "Episode",
             "favorites" => "Movie,Series,Episode",
+            "history" => "Movie,Episode",
             "" | "home" => "Movie,Series",
             _ => return Err(INVALID),
         };
         q = q.query(&[("Recursive", "true"), ("IncludeItemTypes", types)]);
         if f.kind == "favorites" {
             q = q.query(&[("IsFavorite", "true")])
+        }
+        if !f.genre.is_empty() {
+            q = q.query(&[("Genres", &f.genre)]);
+        }
+        if !f.year.is_empty() {
+            if !(1880..=2200).contains(&f.year.parse::<u16>().map_err(|_| INVALID)?) {
+                return Err(INVALID);
+            }
+            q = q.query(&[("Years", &f.year)]);
+        }
+        if f.kind == "history" {
+            q = q.query(&[("Filters", "IsPlayed")])
+        } else if !f.watched.is_empty() {
+            q = q.query(&[(
+                "IsPlayed",
+                match f.watched.as_str() {
+                    "yes" => "true",
+                    "no" => "false",
+                    _ => return Err(INVALID),
+                },
+            )])
         }
         if f.kind == "episodes" {
             q = q.query(&[
@@ -59,7 +102,30 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
                 ("SortOrder", "Ascending"),
             ])
         } else {
-            q = q.query(&[("SortBy", "DateCreated"), ("SortOrder", "Descending")])
+            let by = if f.kind == "history" {
+                "DatePlayed"
+            } else {
+                match f.sort.as_str() {
+                    "" | "recent" => "DateCreated",
+                    "year" => "ProductionYear",
+                    "rating" => "CommunityRating",
+                    "title" => "SortName",
+                    "duration" => "Runtime",
+                    "popular" => "PlayCount",
+                    _ => return Err(INVALID),
+                }
+            };
+            q = q.query(&[
+                ("SortBy", by),
+                (
+                    "SortOrder",
+                    if by == "SortName" {
+                        "Ascending"
+                    } else {
+                        "Descending"
+                    },
+                ),
+            ])
         }
     }
     let data = read(q).await?;
@@ -289,6 +355,24 @@ pub async fn report(
     }
     checked(s.request(&u,Method::POST,path).json(&json!({"ItemId":key(&i)?,"MediaSourceId":key(&e.source)?,"PlaySessionId":e.sid,"PositionTicks":(e.position*10_000_000.) as u64,"PlayMethod":"DirectPlay","IsPaused":e.paused,"CanSeek":true}))).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn genres(State(s): State<App>, h: HeaderMap) -> Api {
+    let u = s.user(&h).await?;
+    let data = read(s.request(&u, Method::GET, "/Genres").query(&[
+        ("UserId", u.id.as_str()),
+        ("Recursive", "true"),
+        ("IncludeItemTypes", "Movie,Series"),
+        ("Limit", "200"),
+    ]))
+    .await?;
+    let names: Vec<_> = data["Items"]
+        .as_array()
+        .ok_or(UPSTREAM)?
+        .iter()
+        .filter_map(|x| x["Name"].as_str())
+        .collect();
+    Ok(Json(json!(names)))
 }
 
 #[cfg(test)]

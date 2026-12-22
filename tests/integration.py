@@ -57,6 +57,10 @@ class Library(BaseHTTPRequestHandler):
             return self.reply({}, 401)
         if path == "/Users/Me":
             return self.reply(user)
+        if path == "/Users":
+            return self.reply([{**user,"Name":"Family","Secret":"hidden"}])
+        if path == "/Genres":
+            return self.reply({"Items":[{"Name":"短片"}]})
         source = {"Id": SOURCE, "Protocol": "File", "VideoType": "VideoFile",
                   "Path": str(root / "library/test.mp4"), "Container": "mp4", "Size": len(video),
                   "MediaStreams": [{"Type": "Video", "Codec": "h264", "Height": 720},
@@ -126,6 +130,15 @@ def test(origin, worker):
     call("/api/session", {**login, "password": ""}, 401)
     call("/api/session", login)
     call("/api/session")
+    assert json.loads(call("/api/genres")[0]) == ["短片"]
+    members = json.loads(call("/api/family")[0])
+    assert members[0]["admin"] and "Secret" not in members[0]
+    call("/api/family/" + USER, {"disabled": True}, 403)
+    call("/api/family", {"name":"member","password":"short","tv":True}, 400)
+    call("/api/items?kind=movies&sort=invalid", expected=400)
+    call("/api/items?kind=movies&year=0", expected=400)
+    call("/api/items?kind=movies&sort=rating&year=2026&watched=no")
+    call("/api/items?kind=history")
     for k in ["home", "movies", "resume", "favorites"]:
         assert json.loads(call("/api/items?kind="+k)[0])["items"][0]["id"] == FILM
     call("/api/items?kind=episodes&parent=bad", expected=400)
