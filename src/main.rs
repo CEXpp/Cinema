@@ -330,6 +330,7 @@ fn router(state: App) -> Router {
         .route("/api/sub/{item}/{source}/{index}", get(media::subtitle))
         .route("/api/events/{item}", post(media::report))
         .route("/api/genres", get(media::genres))
+        .route("/api/studios", get(media::studios))
         .route("/api/password", post(family::password))
         .route("/api/scan", post(family::scan));
     let routes = if private {

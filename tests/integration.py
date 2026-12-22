@@ -63,6 +63,12 @@ class Library(BaseHTTPRequestHandler):
             return self.reply(b"",204)
         if path == "/Users":
             return self.reply([{**user,"Name":"Family","Secret":"hidden"}])
+        if path == "/Studios":
+            assert query["UserId"] == [USER]
+            return self.reply({"Items":[{"Id":SOURCE, "Name":"星河", "Path":"hidden"}, {"Id":"bad", "Name":"bad"}]})
+        if path == "/Items" and "StudioIds" in query:
+            assert query["StudioIds"] == [SOURCE] and query["UserId"] == [USER]
+            assert query["Limit"] == ["12"]
         if path == "/Genres":
             return self.reply({"Items":[{"Name":"短片"}]})
         source = {"Id": SOURCE, "Protocol": "File", "VideoType": "VideoFile",
@@ -155,6 +161,10 @@ def test(origin, worker):
     call("/api/items?kind=movies&sort=invalid", expected=400)
     call("/api/items?kind=movies&year=0", expected=400)
     call("/api/items?kind=movies&sort=rating&year=2026&watched=no")
+    assert json.loads(call("/api/studios")[0]) == [{"id":SOURCE, "name":"星河"}]
+    call(f"/api/items?kind=home&studio={SOURCE}&limit=12")
+    call("/api/items?kind=movies&studio=invalid", expected=400)
+    call("/api/items?kind=movies&limit=500", expected=400)
     call("/api/items?kind=history")
     upcoming = json.loads(call("/api/items?kind=next")[0])["items"]
     assert len(upcoming) == 1 and upcoming[0]["episode"] == 2

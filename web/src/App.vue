@@ -1,21 +1,23 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
 import {
-  ArrowRight,
   Play,
   Heart,
-  Film as FilmIcon,
-  Home,
-  Tv,
   Search,
-  LogOut,
   X,
-  SlidersHorizontal,
-  Check,
-  Download,
-  Star,
+  ChevronLeft,
+  Eye,
+  EyeOff,
+  Trash2,
+  LockKeyhole,
+  UserRound,
   Clapperboard,
 } from 'lucide-vue-next';
+import Emblem from './Emblem.vue';
+import CinemaHome from './Home.vue';
+import FilmTile from './FilmTile.vue';
+import Shelf from './Shelf.vue';
+import type { Collection } from './library';
 import {
   api,
   type User,
@@ -24,7 +26,6 @@ import {
   type Page,
   art,
   title,
-  percent,
   clock,
   size,
   errorText,
@@ -41,11 +42,20 @@ const user = ref<User>(),
   error = ref(''),
   loading = ref(false);
 const nav = [
-  { id: 'home', name: '首页', icon: Home },
-  { id: 'movies', name: '电影', icon: FilmIcon },
-  { id: 'series', name: '剧集', icon: Tv },
-  { id: 'favorites', name: '收藏', icon: Heart },
+  { id: 'home', name: '首页' },
+  { id: 'movies', name: '电影' },
+  { id: 'series', name: '剧集' },
+  { id: 'favorites', name: '收藏' },
 ];
+const revealed = ref(false),
+  searchBox = ref<HTMLInputElement>(),
+  prior = ref('home');
+const recentQueries = ref<string[]>([]),
+  studio = ref(''),
+  collection = ref('');
+const isSearch = computed(() => tab.value === 'search');
+const queryReady = computed(() => query.value.trim().length > 0);
+const homeVersion = ref(0);
 const profile = ref(false),
   genres = ref<string[]>([]),
   genre = ref(''),
@@ -63,17 +73,20 @@ const tab = ref('home'),
 const nextEpisodes = computed(() =>
   upcoming.value.filter((episode) => !resume.value.some((film) => film.id === episode.id)),
 );
-const hero = computed(() => resume.value[0] || films.value[0]);
 const inHistory = computed(() => tab.value === 'history');
 const isHome = computed(() => tab.value === 'home' && !query.value.trim());
-const heading = computed(() =>
-  query.value.trim()
-    ? '搜索结果'
-    : isHome.value
-      ? '最近入库'
-      : inHistory.value
-        ? '已看完'
-        : nav.find((n) => n.id === tab.value)?.name,
+const currentTitle = computed(
+  () =>
+    collection.value ||
+    (inHistory.value ? '观看记录' : nav.find((n) => n.id === tab.value)?.name || '全部影片'),
+);
+const countText = computed(
+  () =>
+    total.value.toLocaleString('zh-CN') +
+    (tab.value === 'series' ? ' 部剧集' : tab.value === 'movies' ? ' 部电影' : ' 项'),
+);
+const filtered = computed(
+  () => !!(genre.value || year.value || watched.value || sort.value !== 'recent' || studio.value),
 );
 const modal = ref<HTMLDialogElement>(),
   detail = ref<Film>(),
@@ -99,7 +112,8 @@ async function browse(more = false) {
   loading.value = true;
   error.value = '';
   const params = new URLSearchParams({
-    kind: tab.value,
+    kind: isSearch.value || tab.value === 'collection' ? 'home' : tab.value,
+    studio: studio.value,
     q: query.value.trim(),
     ...(!isHome.value && !inHistory.value
       ? { genre: genre.value, sort: sort.value, watched: watched.value, year: year.value }
@@ -114,7 +128,7 @@ async function browse(more = false) {
     if (token !== seq) return;
     films.value = more ? films.value.concat(p.items) : p.items;
     if (r) resume.value = r.items;
-    total.value = p.total;
+    total.value = p.total ?? p.items.length;
     if (isHome.value && !more) {
       upcoming.value = [];
       api<Page>('items?kind=next')
@@ -140,16 +154,19 @@ watch(user, (value) => {
 });
 function clearFilters() {
   genre.value = '';
+  studio.value = '';
+  collection.value = '';
   sort.value = 'recent';
   year.value = '';
   watched.value = '';
 }
-watch([tab, query, genre, sort, watched, year], () => {
+watch([tab, query, genre, sort, watched, year, studio], () => {
   ++seq;
   clearTimeout(timer);
   films.value = [];
   total.value = 0;
   error.value = '';
+  loading.value = tab.value !== 'transfer';
   timer = window.setTimeout(() => browse(), query.value ? 240 : 0);
 });
 function go(id: string) {
@@ -160,12 +177,51 @@ function go(id: string) {
   query.value = '';
   window.scrollTo(0, 0);
 }
+function visit(group: Collection) {
+  go(group.tab || 'collection');
+  if (group.genre) genre.value = group.genre;
+  if (group.studio) studio.value = group.studio;
+  if (group.sort) sort.value = group.sort;
+  if (!group.tab) collection.value = group.label;
+}
+async function startSearch() {
+  prior.value = tab.value === 'collection' ? 'home' : tab.value;
+  go('search');
+  await nextTick();
+  searchBox.value?.focus();
+}
+function remember() {
+  const term = query.value.trim();
+  if (!term || user.value?.private) return;
+  recentQueries.value = [term, ...recentQueries.value.filter((v) => v !== term)].slice(0, 6);
+}
+function keys(e: KeyboardEvent) {
+  if (!user.value || profile.value || playback.value || modal.value?.open || e.defaultPrevented) return;
+  if (e.key === 'Escape') {
+    if (isSearch.value && query.value) query.value = '';
+    else if (isSearch.value) go(prior.value);
+    else if (filterOpen.value) filterOpen.value = false;
+    else if (tab.value === 'collection' || inHistory.value) go('home');
+  }
+  if (
+    e.key === '/' &&
+    !isSearch.value &&
+    !e.metaKey &&
+    !e.altKey &&
+    !e.ctrlKey &&
+    !(e.target instanceof HTMLInputElement)
+  ) {
+    e.preventDefault();
+    startSearch();
+  }
+}
 async function signin() {
   waiting.value = true;
   error.value = '';
   try {
     user.value = await api<User>('session', { username: login.value, password: password.value });
     password.value = '';
+    revealed.value = false;
     await browse();
   } catch (e) {
     error.value = errorText(e);
@@ -175,6 +231,8 @@ async function signin() {
 }
 function reset() {
   seq++;
+  recentQueries.value = [];
+  revealed.value = false;
   modal.value?.close();
   profile.value = false;
   genres.value = [];
@@ -198,6 +256,7 @@ async function logout() {
 }
 onMounted(async () => {
   window.addEventListener('signedout', reset);
+  window.addEventListener('keydown', keys);
   api<{ private: boolean }>('mode')
     .then((m) => {
       privateMode.value = m.private;
@@ -216,6 +275,7 @@ onMounted(async () => {
 onUnmounted(() => {
   clearTimeout(timer);
   window.removeEventListener('signedout', reset);
+  window.removeEventListener('keydown', keys);
 });
 async function loadEpisodes(f: Film) {
   const page = await api<Page>('items?kind=episodes&parent=' + f.id + '&start=' + episodes.value.length);
@@ -225,6 +285,7 @@ async function loadEpisodes(f: Film) {
   }
 }
 async function show(f: Film) {
+  if (isSearch.value) remember();
   detail.value = f;
   episodes.value = [];
   modalError.value = '';
@@ -285,6 +346,7 @@ async function removeMovie(f: Film) {
     films.value = films.value.filter((m) => m.id !== f.id);
     resume.value = resume.value.filter((m) => m.id !== f.id);
     total.value = Math.max(0, total.value - 1);
+    homeVersion.value++;
     modal.value?.close();
   } catch (e) {
     modalError.value = errorText(e);
@@ -312,47 +374,77 @@ function missing(e: Event) {
 </script>
 
 <template>
-  <div v-if="!user" class="entry">
-    <div class="horizon" aria-hidden="true">
-      <div class="sun"></div>
-      <i></i><i></i><i></i>
-    </div>
-    <div class="wordmark"><span class="brand"></span>CINEMA</div>
-    <div class="entry-copy">
-      <span class="overline">PRIVATE SCREENING</span>
-      <h1>今晚，看点什么？</h1>
-    </div>
+  <main v-if="!user" class="entry">
+    <div class="welcome-art"><Emblem /></div>
     <form @submit.prevent="signin" class="signin">
-      <h2>{{ privateMode ? '登录独立片库' : '登录家庭影院' }}</h2>
-      <p>
-        {{ privateMode ? '请使用独立片库的专用账号。' : '使用你的 Jellyfin 账号，继续上次的观看。' }}
-      </p>
-      <label
-        >账号<input
+      <h1>{{ privateMode ? '独立片库' : '家庭影院' }}</h1>
+      <div class="field glass">
+        <UserRound aria-hidden="true" />
+        <input
           v-model.trim="login"
           name="username"
+          aria-label="账号"
           required
           autocomplete="username"
-          placeholder="输入用户名"
-      /></label>
-      <label
-        >密码<input
+          placeholder="Jellyfin 账号"
+        />
+      </div>
+      <div class="field glass">
+        <LockKeyhole aria-hidden="true" />
+        <input
           v-model="password"
           name="password"
-          type="password"
+          aria-label="密码"
+          :type="revealed ? 'text' : 'password'"
+          required
           autocomplete="current-password"
-          placeholder="输入密码"
-      /></label>
+          placeholder="密码"
+        />
+        <button
+          type="button"
+          class="plain"
+          :aria-label="revealed ? '隐藏密码' : '显示密码'"
+          @click="revealed = !revealed"
+        >
+          <EyeOff v-if="revealed" /><Eye v-else />
+        </button>
+      </div>
       <p v-if="error" role="alert">{{ error }}</p>
-      <button class="primary" :disabled="waiting">
-        {{ waiting ? '正在连接…' : '进入影院' }} <ArrowRight />
+      <button type="submit" class="primary glass" :disabled="waiting">
+        {{ waiting ? '正在连接…' : '进入影院' }}
       </button>
     </form>
-  </div>
+  </main>
   <template v-else>
-    <header>
-      <button class="wordmark" aria-label="影院首页" @click="go('home')">
-        <span class="brand"></span>CINEMA
+    <header v-if="isSearch" class="searchbar">
+      <button class="icon" aria-label="返回" @click="go(prior)"><ChevronLeft /></button>
+      <form @submit.prevent="remember" class="field search glass">
+        <Search />
+        <input
+          type="search"
+          aria-label="搜索片库"
+          ref="searchBox"
+          maxlength="80"
+          :placeholder="user.private ? '搜索片名或编号' : '搜索电影、剧集'"
+          v-model="query"
+        />
+        <button
+          class="plain"
+          v-if="query"
+          type="button"
+          aria-label="清空搜索"
+          @click="
+            query = '';
+            searchBox?.focus();
+          "
+        >
+          <X />
+        </button>
+      </form>
+    </header>
+    <header v-else>
+      <button class="icon" aria-label="搜索片库" title="搜索片库  /" @click="startSearch">
+        <Search />
       </button>
       <nav aria-label="主导航">
         <button
@@ -361,37 +453,30 @@ function missing(e: Event) {
           :aria-current="tab === n.id ? 'page' : undefined"
           @click="go(n.id)"
         >
-          <component :is="n.icon" />{{ n.name }}
+          {{ n.name }}
         </button>
         <button
           v-if="user.request"
           :aria-current="tab === 'transfer' ? 'page' : undefined"
           @click="go('transfer')"
         >
-          <Download />点片
+          资源
         </button>
       </nav>
-      <label class="search"
-        ><Search /><input
-          v-model="query"
-          type="search"
-          aria-label="搜索片库"
-          :placeholder="user.private ? '搜索片名或编号' : '搜索片库'"
-          @focus="tab === 'transfer' && go('home')"
-      /></label>
-      <div class="userActions">
-        <button
-          class="account"
-          :title="user.name + ' · 我的影院'"
-          aria-label="账号设置"
-          @click="profile = true"
+      <button class="icon account" aria-label="账号设置" title="设置" @click="profile = true">
+        <svg
+          viewBox="0 0 28 28"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.65"
+          stroke-linejoin="round"
+          stroke-linecap="round"
+          aria-hidden="true"
         >
-          <span>{{ user.name.slice(0, 1) }}</span>
-        </button>
-        <button class="signout" title="退出登录" aria-label="退出登录" @click="logout">
-          <LogOut />
-        </button>
-      </div>
+          <path d="M25 13 19.7 4H8.2L2.4 14l5.8 10h11.5l3.9-6.6M18 14h7" />
+          <circle cx="14" cy="14" r="3.8" />
+        </svg>
+      </button>
     </header>
     <Account
       v-if="profile"
@@ -399,101 +484,83 @@ function missing(e: Event) {
       @close="profile = false"
       @signedout="reset"
       @history="go('history')"
+      @logout="
+        profile = false;
+        logout();
+      "
     />
-    <main>
+    <main class="library" :key="tab">
       <div v-if="error" class="notice" role="alert">
-        {{ error }} <button @click="browse()">重试</button>
+        {{ error }}<button @click="browse()">重试</button>
       </div>
       <Transfers v-if="tab === 'transfer' && user.request" :admin="user.admin" @play="openPlayback" />
+      <template v-else-if="isHome">
+        <CinemaHome
+          :key="homeVersion"
+          v-if="films.length || resume.length || nextEpisodes.length"
+          :films="films"
+          :genres="genres"
+          :resume="resume"
+          :next="nextEpisodes"
+          :total="total"
+          @visit="visit"
+          @show="show"
+          @play="play"
+        />
+        <div v-else-if="!loading && !error" class="empty">
+          <Clapperboard />
+          <h2>片库暂时没有影片</h2>
+          <button v-if="user.request" @click="go('transfer')">去点片</button
+          ><button v-else @click="browse()">刷新片库</button>
+        </div>
+      </template>
       <template v-else>
-        <section v-if="isHome && hero" class="hero" :key="hero.id">
-          <img v-if="hero.backdrop || hero.poster" :src="art(hero, true)" alt="" @error="missing" />
-          <div class="copy">
-            <span class="overline">{{ hero.position ? '继续观看' : '今日放映' }}</span>
-            <h1>{{ hero.series || hero.title }}</h1>
-            <div class="meta">
-              <b v-if="hero.rating"><Star />{{ hero.rating.toFixed(1) }}</b> {{ hero.year }}
-              <span>{{ hero.genres?.slice(0, 3).join(' / ') }}</span
-              ><span v-if="hero.duration">{{ Math.round(hero.duration / 60) }} 分钟</span>
-            </div>
-            <p>{{ hero.series ? title(hero) : hero.overview }}</p>
-            <div class="actions">
-              <button class="primary" :disabled="opening" @click="play(hero)">
-                <Play fill="currentColor" />{{ label(hero) }}
+        <div class="history-chips" v-if="isSearch && recentQueries.length">
+          <button v-for="term in recentQueries" :key="term" @click="query = term">{{ term }}</button>
+          <button class="danger" aria-label="清除搜索记录" @click="recentQueries = []">
+            <Trash2 />
+          </button>
+        </div>
+        <Shelf v-if="inHistory && resume.length" heading="继续观看">
+          <FilmTile shape="resume" v-for="f in resume" :key="f.id" :film="f" @click="play(f)" />
+        </Shelf>
+        <section class="collection" :aria-label="isSearch ? '搜索片库' : currentTitle">
+          <div class="toolbar">
+            <template v-if="isSearch"
+              ><h2>{{ queryReady ? '搜索结果' : '最近入库' }}</h2></template
+            >
+            <template v-else-if="inHistory"
+              ><button class="link" @click="go('home')"><ChevronLeft />首页</button>
+              <h2>已看完</h2></template
+            >
+            <template v-else>
+              <button v-if="tab === 'collection'" class="icon" aria-label="返回首页" @click="go('home')">
+                <ChevronLeft />
               </button>
-              <button @click="show(hero)">详情</button>
               <button
-                :aria-label="hero.favorite ? '取消收藏' : '收藏'"
-                :aria-pressed="hero.favorite"
-                @click="toggle(hero)"
+                class="filter-pill"
+                :aria-pressed="!filtered"
+                @click="
+                  clearFilters();
+                  filterOpen = false;
+                "
               >
-                <Heart :fill="hero.favorite ? 'currentColor' : 'none'" />
+                全部
               </button>
-            </div>
+              <button
+                class="filter-pill"
+                aria-label="筛选与排序"
+                :aria-pressed="filterOpen || filtered"
+                :aria-expanded="filterOpen"
+                @click="filterOpen = !filterOpen"
+              >
+                筛选
+              </button>
+              <span class="scope" v-if="collection">{{ collection }}</span>
+            </template>
+            <span v-if="!loading" class="count">{{ countText }}</span>
           </div>
-        </section>
-        <section v-if="(isHome || inHistory) && resume.length" class="shelf">
-          <div class="section-head">
-            <h2>继续观看</h2>
-            <button v-if="!inHistory" @click="go('history')">观看记录 <ArrowRight /></button>
-          </div>
-          <div class="strip">
-            <button class="tile wide" v-for="f in resume" :key="f.id" @click="play(f)">
-              <span class="cover"
-                ><Clapperboard /><img
-                  v-if="f.backdrop || f.poster"
-                  :src="art(f, true)"
-                  alt=""
-                  loading="lazy"
-                  @error="missing" /><small>{{ clock(f.position) }}</small
-                ><i :style="{ width: percent(f) + '%' }"></i
-              ></span>
-              <strong>{{ title(f) }}</strong>
-            </button>
-          </div>
-        </section>
-        <section v-if="isHome && nextEpisodes.length" class="shelf" aria-label="接着追剧">
-          <div class="section-head">
-            <h2>接着追剧</h2>
-            <button @click="go('series')">全部剧集 <ArrowRight /></button>
-          </div>
-          <div class="strip">
-            <button
-              class="tile wide"
-              v-for="episode in nextEpisodes"
-              :key="episode.id"
-              @click="play(episode)"
-            >
-              <span class="cover">
-                <Clapperboard /><img
-                  v-if="episode.backdrop || episode.poster"
-                  :src="art(episode, true)"
-                  alt=""
-                  loading="lazy"
-                  @error="missing"
-                />
-                <small>下一集</small>
-              </span>
-              <strong>{{ title(episode) }}</strong>
-            </button>
-          </div>
-        </section>
-        <section class="shelf">
-          <div class="section-head">
-            <h2>
-              {{ heading }}<span v-if="total">{{ total }}</span>
-            </h2>
-            <button
-              v-if="!isHome && !inHistory"
-              :aria-expanded="filterOpen"
-              @click="filterOpen = !filterOpen"
-            >
-              <SlidersHorizontal /> 筛选与排序
-              {{ genre || year || watched || sort !== 'recent' ? '· 已启用' : '' }}
-            </button>
-            <button v-if="inHistory" @click="go('home')">返回首页</button>
-          </div>
-          <div v-if="!isHome && !inHistory && filterOpen" class="filters">
+          <div v-if="filterOpen" class="filters">
             <select v-model="sort" aria-label="排序">
               <option value="recent">最近入库</option>
               <option value="popular">播放次数</option>
@@ -502,7 +569,7 @@ function missing(e: Event) {
               <option value="duration">片长优先</option>
               <option value="title">按名称排序</option>
             </select>
-            <select v-model="genre" aria-label="类型">
+            <select v-model="genre" @change="if (!studio) collection = genre;" aria-label="类型">
               <option value="">全部类型</option>
               <option v-for="g in genres" :key="g">{{ g }}</option>
             </select>
@@ -517,23 +584,9 @@ function missing(e: Event) {
             </select>
             <button @click="clearFilters">重置</button>
           </div>
+
           <div class="grid">
-            <button class="tile" v-for="f in films" :key="f.id" @click="show(f)">
-              <span class="cover"
-                ><Clapperboard /><img
-                  v-if="f.poster"
-                  :src="art(f)"
-                  alt=""
-                  loading="lazy"
-                  @error="missing"
-                />
-                <small v-if="f.played"><Check /> 已看</small
-                ><small v-else-if="f.rating"><Star />{{ f.rating.toFixed(1) }}</small>
-                <i v-if="f.position" :style="{ width: percent(f) + '%' }"></i>
-              </span>
-              <strong>{{ title(f) }}</strong
-              ><span>{{ [f.year, f.genres?.[0]].filter(Boolean).join(' · ') }}</span>
-            </button>
+            <FilmTile v-for="f in films" :film="f" :key="f.id" @click="show(f)" />
           </div>
           <button
             class="more"
@@ -542,26 +595,40 @@ function missing(e: Event) {
           >
             加载更多
           </button>
-          <p v-if="loading" role="status">正在读取片库…</p>
-          <p v-else-if="!films.length && !error">
+          <p v-if="!loading && !films.length && !error" class="empty">
             {{
-              query
+              queryReady
                 ? '没有匹配的影片'
                 : inHistory
                   ? '看完的影片会显示在这里。'
-                  : genre || year || watched
+                  : filtered
                     ? '没有符合条件的影片，请调整筛选条件。'
                     : tab === 'favorites'
-                      ? '在影片详情页点亮爱心，即可收藏。'
-                      : '这里还没有影片，请检查媒体库和账号权限。'
+                      ? '在详情页点亮爱心，即可收藏。'
+                      : '片库暂时没有影片'
             }}
           </p>
         </section>
       </template>
+      <div
+        class="skeleton"
+        v-if="loading && !films.length && tab !== 'transfer'"
+        role="status"
+        aria-label="正在读取片库"
+        :class="{ landscape: isHome }"
+      >
+        <div v-for="n in isHome ? 4 : 9" :key="n"><Play /></div>
+      </div>
     </main>
-    <dialog ref="modal" @close="detail = undefined" @click.self="modal?.close()">
+    <dialog
+      class="detail"
+      ref="modal"
+      aria-label="影片详情"
+      @close="detail = undefined"
+      @click.self="modal?.close()"
+    >
       <article v-if="detail">
-        <div class="banner">
+        <div class="banner" :class="{ compact: !detail.backdrop && !detail.poster }">
           <img
             v-if="detail.backdrop || detail.poster"
             :src="art(detail, true)"
@@ -610,7 +677,7 @@ function missing(e: Event) {
             v-if="user.admin && detail.type === 'Movie'"
             :disabled="opening"
             @click="removeMovie(detail)"
-            style="color: #ffb7aa; font-size: 14px"
+            class="danger"
           >
             移入回收站
           </button>
@@ -632,58 +699,3 @@ function missing(e: Event) {
     />
   </template>
 </template>
-<style scoped>
-.userActions,
-.section-head,
-.filters,
-.facts {
-  display: flex;
-  align-items: center;
-}
-.userActions {
-  flex-shrink: 0;
-  gap: 0;
-}
-.signout,
-.section-head button {
-  color: var(--muted);
-}
-.section-head {
-  justify-content: space-between;
-  gap: 12px;
-}
-.section-head button {
-  font-size: 14px;
-}
-.filters {
-  gap: 10px;
-  flex-wrap: wrap;
-  margin: 14px 0 24px;
-}
-.filters select {
-  flex: 1 1 135px;
-  width: auto;
-  max-width: 220px;
-}
-.facts {
-  gap: 8px 14px;
-  flex-wrap: wrap;
-  color: var(--accent);
-  font-size: 14px;
-}
-@media (max-width: 820px) {
-  .signout {
-    padding: 0;
-    min-width: 30px;
-  }
-  .signout svg {
-    width: 16px;
-  }
-  .userActions {
-    gap: 2px;
-  }
-  .filters select {
-    max-width: none;
-  }
-}
-</style>

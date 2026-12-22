@@ -12,6 +12,7 @@ import {
   RotateCcw,
   RotateCw,
 } from 'lucide-vue-next';
+import { defaultSpeed, skip, subsize, speeds, captions } from './preferences';
 import { decodeText, toVtt } from './subtitles';
 import { api, clock, size, title, type Playback } from './api';
 const props = defineProps<{ playback: Playback }>();
@@ -31,27 +32,10 @@ const sourceIndex = ref(0),
   source = computed(() => sources[sourceIndex.value]!);
 const volume = ref(1),
   muted = ref(false),
-  speed = ref(1),
+  speed = ref(defaultSpeed.value),
   subtitle = ref(''),
-  track = ref(''),
-  subsize = ref(preferredSize());
-function preferredSize() {
-  try {
-    const n = Number(localStorage.getItem('cinema.subtitle-size'));
-    if (n >= 70 && n <= 175 && n % 5 === 0) return n;
-  } catch {
-    /* Storage is optional in private browsing. */
-  }
-  return 100;
-}
-watch(subsize, (n) => {
-  try {
-    localStorage.setItem('cinema.subtitle-size', String(n));
-  } catch {
-    /* Keep the current playback preference in memory. */
-  }
-  setLines();
-});
+  track = ref('');
+watch(subsize, setLines);
 const pip = !!document.pictureInPictureEnabled;
 type AudioList = Array<{ enabled: boolean; label: string; language: string }>;
 const audio = ref<string[]>([]);
@@ -149,10 +133,10 @@ function key(e: KeyboardEvent) {
       seek(0);
       break;
     case 'arrowright':
-      seek(v.currentTime + 10);
+      seek(v.currentTime + skip.value);
       break;
     case 'arrowleft':
-      seek(v.currentTime - 10);
+      seek(v.currentTime - skip.value);
       break;
     case 'f':
       full();
@@ -254,7 +238,12 @@ function setup() {
   audio.value = Array.from(audioTracks() || []).map(
     (t, i) => t.label || t.language || '音轨 ' + (i + 1),
   );
-  const sub = source.value.subs.find((t) => /简体|简中|中文|chi|zho|chs/i.test(t.title));
+  const sub =
+    captions.value === 0
+      ? undefined
+      : captions.value === 2
+        ? source.value.subs[0]
+        : source.value.subs.find((t) => /简体|简中|中文|chi|zho|chs/i.test(t.title));
   subtitle.value = sub ? String(sub.index) : '';
   setSub();
   v.play().catch(() => controls());
@@ -442,7 +431,7 @@ onBeforeUnmount(() => {
         /></label>
         <label
           >播放速度<select v-model.number="speed" @change="video!.playbackRate = speed">
-            <option v-for="x in [0.75, 1, 1.25, 1.5, 2]" :key="x" :value="x">{{ x }} ×</option>
+            <option v-for="x in speeds" :key="x" :value="x">{{ x }} ×</option>
           </select></label
         >
       </div>
@@ -465,8 +454,8 @@ onBeforeUnmount(() => {
           <button :aria-label="playing ? '暂停' : '播放'" @click="toggle">
             <Pause v-if="playing" /><Play v-else fill="currentColor" />
           </button>
-          <button aria-label="快退十秒" @click="seek(current - 10)"><RotateCcw /></button>
-          <button aria-label="快进十秒" @click="seek(current + 10)"><RotateCw /></button>
+          <button :aria-label="'快退' + skip + '秒'" @click="seek(current - skip)"><RotateCcw /></button>
+          <button :aria-label="'快进' + skip + '秒'" @click="seek(current + skip)"><RotateCw /></button>
           <span>{{ clock(current) }} / {{ clock(duration) }}</span>
           <button aria-label="静音" @click="video!.muted = !muted">
             <VolumeX v-if="muted" /><Volume2 v-else />
