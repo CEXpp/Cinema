@@ -225,7 +225,7 @@ async function show(f: Film) {
       modalError.value = errorText(e);
     }
 }
-async function play(f: Film) {
+async function play(f: Film, fromStart = false) {
   if (f.type === 'Series') return show(f);
   if (opening.value) return;
   opening.value = true;
@@ -233,6 +233,7 @@ async function play(f: Film) {
   error.value = '';
   try {
     const data = await api<Playback>('play/' + f.id, {});
+    if (fromStart) data.item.position = 0;
     modal.value?.close();
     playback.value = data;
   } catch (e) {
@@ -539,6 +540,13 @@ function missing(e: Event) {
             >
               <Play fill="currentColor" />{{ label(detail) }}
             </button>
+            <button
+              v-if="detail.position && detail.type !== 'Series'"
+              :disabled="opening"
+              @click="play(detail, true)"
+            >
+              从头播放
+            </button>
             <button @click="toggle(detail)">
               <Heart :fill="detail.favorite ? 'currentColor' : 'none'" />{{
                 detail.favorite ? '已收藏' : '收藏'
@@ -591,6 +599,7 @@ function missing(e: Event) {
   align-items: center;
 }
 .userActions {
+  flex-shrink: 0;
   gap: 0;
 }
 .signout,
@@ -620,7 +629,7 @@ function missing(e: Event) {
   color: var(--accent);
   font-size: 14px;
 }
-@media (max-width: 760px) {
+@media (max-width: 820px) {
   .signout {
     padding: 0;
     min-width: 30px;

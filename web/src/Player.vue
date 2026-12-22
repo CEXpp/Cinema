@@ -33,7 +33,24 @@ const volume = ref(1),
   speed = ref(1),
   subtitle = ref(''),
   track = ref(''),
-  subsize = ref(100);
+  subsize = ref(preferredSize());
+function preferredSize() {
+  try {
+    const n = Number(localStorage.getItem('cinema.subtitle-size'));
+    if (n >= 70 && n <= 175 && n % 5 === 0) return n;
+  } catch {
+    /* Storage is optional in private browsing. */
+  }
+  return 100;
+}
+watch(subsize, (n) => {
+  try {
+    localStorage.setItem('cinema.subtitle-size', String(n));
+  } catch {
+    /* Keep the current playback preference in memory. */
+  }
+  setLines();
+});
 const pip = !!document.pictureInPictureEnabled;
 type AudioList = Array<{ enabled: boolean; label: string; language: string }>;
 const audio = ref<string[]>([]);
@@ -126,6 +143,9 @@ function key(e: KeyboardEvent) {
     case ' ':
     case 'k':
       toggle();
+      break;
+    case 'home':
+      seek(0);
       break;
     case 'arrowright':
       seek(v.currentTime + 10);
@@ -371,7 +391,13 @@ onBeforeUnmount(() => {
         >
         <label>本机字幕<input type="file" accept=".srt,.vtt" @change="chooseFile" /></label>
         <label
-          >字幕大小<input type="range" min="70" max="175" step="5" v-model.number="subsize"
+          >字幕大小 {{ subsize }}%<input
+            aria-label="字幕大小"
+            type="range"
+            min="70"
+            max="175"
+            step="5"
+            v-model.number="subsize"
         /></label>
         <label
           >播放速度<select v-model.number="speed" @change="video!.playbackRate = speed">

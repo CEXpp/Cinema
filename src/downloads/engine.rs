@@ -263,3 +263,57 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod local_bt {
+    use super::*;
+    use sha1::{Digest, Sha1};
+    #[tokio::test]
+    async fn verify_local_bitfield_before_import() -> Result<()> {
+        let dir = env::temp_dir().canonicalize()?.join(id());
+        std::fs::create_dir(&dir)?;
+        let session = Session::new_with_opts(
+            dir.clone(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let data = b"abc";
+        let mut raw =
+            b"d4:infod6:lengthi3e4:name8:test.mp412:piece lengthi16384e6:pieces20:".to_vec();
+        raw.extend_from_slice(&Sha1::digest(data));
+        raw.extend_from_slice(b"ee");
+        let source = STANDARD.encode(raw);
+        let plan = inspect(&session, &source).await?;
+        assert_eq!(plan.total(), 3);
+        let job = id();
+        let path = dir.join(&job);
+        std::fs::create_dir(&path)?;
+        let file = path.join("test.mp4");
+        std::fs::write(&file, data)?;
+        let cmd = Command {
+            job,
+            limits: Limits::default(),
+            hash: plan.hash.clone(),
+            source,
+            reserve: 0,
+        };
+        let (mut conn, _other) = UnixStream::pair()?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            work(&mut conn, &session, cmd, &dir),
+        )
+        .await??;
+        session.stop().await;
+        inspect_tree(&path, &plan, true)?;
+        assert_eq!(std::fs::read(&file)?, data);
+        std::fs::remove_file(file)?;
+        std::fs::remove_dir(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+}
