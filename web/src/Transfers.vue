@@ -2,12 +2,46 @@
 import { ref, onMounted, onUnmounted } from 'vue';
 import { api, errorText, size, clock } from './api';
 import Catalog from './Catalog.vue';
-defineProps<{ admin: boolean }>();
+import Discovery from './Discovery.vue';
+defineProps<{ admin: boolean; initial: string }>();
 const emit = defineEmits<{ play: [id: string] }>();
 type Limits = { down: number; up: number; peers: number };
 const limits = ref<Limits>();
 const saved = ref(false),
-  mode = ref<'catalog' | 'bt'>('catalog');
+  mode = ref<'online' | 'catalog' | 'bt'>('online');
+const records = ref<HTMLElement>();
+function showRecords() {
+  records.value?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+function order(source: string, name: string, library: string, expected: number) {
+  action(async () => {
+    const p = await api<Plan>('preview', { source });
+    disk.value = p.disk;
+    if (p.size > p.disk.available) throw Error('可用空间不足，请切换版本。');
+    if (library === 'Series') {
+      const tag = name.split(' ').at(-1)!.toUpperCase();
+      const episodes = p.files.filter(([n]) => /\.(mp4|mkv|m4v|mov|webm|avi|ts|m2ts)$/i.test(n));
+      const wrong = episodes.some(([n]) => {
+        const match = n
+          .split('/')
+          .pop()
+          ?.match(/\bS(\d{1,4})E(\d{1,4})\b/i);
+        if (!match) return tag.includes('E') && episodes.length > 1;
+        const s = 'S' + Number(match[1]).toString().padStart(2, '0');
+        return tag !== (tag.includes('E') ? s + 'E' + Number(match[2]).toString().padStart(2, '0') : s);
+      });
+      if (wrong) throw Error('文件清单与选择的季集不符，未下载。请换一个版本。');
+    }
+    if (p.size !== expected) {
+      preview.value = p;
+      target.value = library;
+      title.value = name;
+      authorized.value = false;
+      return;
+    }
+    await api('jobs', { preview: p.preview, title: name, target: library, authorized: true });
+  });
+}
 async function applyLimits() {
   if (!limits.value) return;
   limits.value = await api<Limits>('limits', limits.value);
@@ -119,7 +153,7 @@ async function inspect() {
   const plan = await api<Plan>('preview', { source: data });
   disk.value = plan.disk;
   preview.value = plan;
-  const main = plan.files.find(([n]) => !/\.(srt|ass|ssa|vtt)$/i.test(n));
+  const main = plan.files.find(([n]) => /\.(mp4|mkv|m4v|mov|webm|avi|ts|m2ts)$/i.test(n));
   title.value =
     main?.[0]
       .split('/')
@@ -155,16 +189,30 @@ function command(j: Row, cmd: string) {
 </script>
 <template>
   <section class="request">
-    <h2>点片</h2>
-    <template v-if="disk">
+    <div class="heading">
+      <h2>点片</h2>
+      <button @click="showRecords">下载记录{{ jobs.length ? ' · ' + jobs.length : '' }}</button>
+    </div>
+    <details v-if="disk" class="storage">
+      <summary>可新增 {{ size(disk.available) }} · 查看磁盘用量</summary>
       <p>可新增 {{ size(disk.available) }}　·　剩余 {{ size(disk.free) }} / {{ size(disk.total) }}</p>
       <progress :value="disk.used" :max="disk.total" aria-label="磁盘使用量"></progress>
       <p>
         已用 {{ size(disk.used) }}　·　任务待写入 {{ size(disk.reserved) }}　·　系统预留
         {{ size(disk.reserve) }}
       </p>
-    </template>
+    </details>
     <div class="sources" v-if="!preview">
+      <button
+        :aria-pressed="mode === 'online'"
+        :disabled="busy"
+        @click="
+          mode = 'online';
+          reset();
+        "
+      >
+        在线点片
+      </button>
       <button
         :aria-pressed="mode === 'catalog'"
         :disabled="busy"
@@ -186,7 +234,20 @@ function command(j: Row, cmd: string) {
         磁力 / 种子
       </button>
     </div>
-    <Catalog v-if="mode === 'catalog'" v-show="!preview" :locked="busy" @select="select" />
+    <Discovery
+      v-if="mode === 'online'"
+      v-show="!preview"
+      :initial="initial"
+      :available="disk?.available"
+      :jobs="jobs"
+      :locked="busy"
+      :problem="error"
+      @clear="reset"
+      @order="order"
+      @records="showRecords"
+      @play="emit('play', $event)"
+    />
+    <Catalog v-else-if="mode === 'catalog'" v-show="!preview" :locked="busy" @select="select" />
     <form v-else v-show="!preview" @submit.prevent="action(inspect)">
       <label
         >磁力链接<input
@@ -216,6 +277,9 @@ function command(j: Row, cmd: string) {
       </p>
     </form>
     <form v-if="preview && disk" @submit.prevent="action(confirm)" class="queue-row">
+      <p role="alert" v-if="mode === 'online'">
+        实际大小与目录不符，尚未下载。请核对文件和大小后重新确认。
+      </p>
       <h2>{{ size(preview.size) }} · {{ preview.files.length }} 个文件</h2>
       <details>
         <summary>文件清单</summary>
@@ -238,7 +302,7 @@ function command(j: Row, cmd: string) {
       </button>
       <button type="button" @click="reset" :disabled="busy">放弃预览</button>
     </form>
-    <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="error && (mode !== 'online' || preview)" role="alert">{{ error }}</p>
     <details v-if="limits && admin" class="limits">
       <summary>下载与上传限速</summary>
       <form @submit.prevent="action(applyLimits)" @input="saved = false">
@@ -265,7 +329,7 @@ function command(j: Row, cmd: string) {
         <button :disabled="busy">{{ saved ? '已保存' : '保存限速' }}</button>
       </form>
     </details>
-    <h2>下载记录</h2>
+    <h2 ref="records">下载记录</h2>
     <p v-if="!jobs.length">还没有任务。</p>
     <div class="queue-row" v-for="j in jobs" :key="j.id">
       <strong>{{ j.title }}</strong>
@@ -335,6 +399,24 @@ function command(j: Row, cmd: string) {
   </section>
 </template>
 <style scoped>
+.heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.storage summary {
+  font-size: 14px;
+}
+@media (max-width: 520px) {
+  .request .sources {
+    gap: 5px;
+  }
+  .sources button {
+    flex: 1;
+    padding-inline: 4px;
+    font-size: 14px;
+  }
+}
 .sources {
   display: flex;
   gap: 10px;

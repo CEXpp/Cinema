@@ -213,6 +213,9 @@ def test(origin, worker):
         call("/api/limits", {"down": 768, "up": 128, "peers": 12})
         assert json.loads(call("/api/jobs")[0])["limits"]["down"] == 768
         call("/api/catalog", {"identifier": "../other"}, 400)
+        call("/api/discover", {"kind": "movie", "id": "tt1234567/../"}, 400)
+        call("/api/discover", {"kind": "series", "id": "tt1234567", "episode": 3}, 400)
+        call("/api/preview", {"source": "ia-online:{}"}, 400)
         call("/api/discard/"+"a"*32, {"confirm":"missing"}, 409)
         assert not any((root / "incoming").iterdir())
         movie = root / "library/Movies/Test/test.mp4"
@@ -238,6 +241,7 @@ def test(origin, worker):
     else:
         call("/api/jobs", expected=403)
         call("/api/catalog", {"query":"demo"}, 403)
+        call("/api/discover", {"kind":"movie", "query":"demo"}, 403)
         call("/api/limits", {"down": 768, "up": 128, "peers": 12}, 403)
     call("/api/session", expected=204, method="DELETE")
     call(stream, expected=401)

@@ -61,13 +61,52 @@ async fn inspect(session: &Arc<Session>, source: &str) -> Result<Plan> {
     Ok(p)
 }
 
+// A public hash from the online catalog can be resolved without waiting for DHT.
+// Re-parse with the normal file policy and bind it to the requested info hash.
+async fn cached_metadata(session: &Arc<Session>, hash: &str) -> Result<Plan> {
+    let mut res = Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .user_agent("Cinema/1.0 (personal media library)")
+        .build()?
+        .get(format!(
+            "https://itorrents.net/torrent/{}.torrent",
+            hash.to_ascii_uppercase()
+        ))
+        .send()
+        .await?;
+    ensure!(res.status() == StatusCode::OK);
+    let mut raw = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        ensure!(raw.len() + chunk.len() <= 2_800_000);
+        raw.extend_from_slice(&chunk);
+    }
+    let plan = inspect(session, &STANDARD.encode(raw)).await?;
+    ensure!(plan.hash.eq_ignore_ascii_case(hash));
+    Ok(plan)
+}
+async fn resolve(session: &Arc<Session>, source: &str) -> Result<Plan> {
+    let Some(hash) = source.strip_prefix("btih:") else {
+        return inspect(session, source).await;
+    };
+    ensure!(hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    if let Ok(plan) = cached_metadata(session, hash).await {
+        return Ok(plan);
+    }
+    let plan = inspect(session, &format!("magnet:?xt=urn:btih:{hash}")).await?;
+    ensure!(plan.hash.eq_ignore_ascii_case(hash));
+    Ok(plan)
+}
+
 async fn work(
     conn: &mut UnixStream,
     session: &Arc<Session>,
     cmd: Command,
     base: &std::path::Path,
 ) -> Result<()> {
-    let p = tokio::time::timeout(Duration::from_secs(55), inspect(session, &cmd.source)).await??;
+    let p = tokio::time::timeout(Duration::from_secs(55), resolve(session, &cmd.source)).await??;
     if cmd.job.is_empty() {
         return send(conn, &p).await;
     }
@@ -102,7 +141,8 @@ async fn work(
         let stats = handle.stats();
         ensure!(stats.error.is_none());
         if stats.finished && stats.progress_bytes == p.total() {
-            return Ok(());
+            session.pause(&handle).await?;
+            return strip_companions(&path, &p);
         }
         ensure!(fs2::available_space(base)? > cmd.reserve);
         let (down, up) = stats
@@ -122,6 +162,30 @@ async fn work(
     }
 }
 
+// Only remove validated, single-link companion files inside this finished job.
+// The web service independently checks the media-only manifest before publishing.
+fn strip_companions(root: &std::path::Path, p: &Plan) -> Result<()> {
+    inspect_tree(root, p, true)?;
+    let mut dirs = std::collections::BTreeSet::new();
+    for (name, _) in &p.files {
+        if companion(name) {
+            let path = root.join(name);
+            std::fs::remove_file(&path)?;
+            dirs.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|x| *x != root)
+                    .map(|d| d.to_path_buf()),
+            );
+        }
+    }
+    for d in dirs.iter().rev() {
+        if d.read_dir()?.next().is_none() {
+            std::fs::remove_dir(d)?;
+        }
+    }
+    inspect_tree(root, &p.media_only(), true)
+}
 fn discard(path: &std::path::Path, manifest: &str) -> Result<()> {
     let p = Plan {
         hash: String::new(),
@@ -158,14 +222,19 @@ fn discard(path: &std::path::Path, manifest: &str) -> Result<()> {
 async fn serve_one(
     mut conn: UnixStream,
     base: PathBuf,
-    locks: Arc<[tokio::sync::Semaphore; 2]>,
+    locks: Arc<[tokio::sync::Semaphore; 3]>,
 ) -> Result<()> {
     let mut reader = BufReader::new(&mut conn);
     let cmd: Command = tokio::time::timeout(Duration::from_secs(5), recv(&mut reader)).await??;
     let preview = cmd.job.is_empty();
     let _permit = tokio::time::timeout(
         Duration::from_secs(4),
-        locks[usize::from(preview)].acquire(),
+        locks[if preview && cmd.source.starts_with("ia-") {
+            2
+        } else {
+            usize::from(preview)
+        }]
+        .acquire(),
     )
     .await??;
     if let Some(manifest) = cmd.source.strip_prefix("discard:") {
@@ -184,7 +253,7 @@ async fn serve_one(
         peer_limit: Some(limits.peers.into()),
         ..Default::default()
     };
-    if preview && !cmd.source.starts_with("magnet:") {
+    if preview && !cmd.source.starts_with("magnet:") && !cmd.source.starts_with("btih:") {
         options.dht = None
     }
     let session = Session::new_with_opts(base.clone(), options).await?;
@@ -222,6 +291,7 @@ pub async fn worker() -> Result<()> {
     let lock = Arc::new([
         tokio::sync::Semaphore::new(1),
         tokio::sync::Semaphore::new(1),
+        tokio::sync::Semaphore::new(3),
     ]);
     loop {
         let (conn, _) = listener.accept().await?;
@@ -251,6 +321,29 @@ mod tests {
         std::fs::remove_file(link).unwrap();
         discard(&root, manifest).unwrap();
         assert!(!root.exists());
+    }
+    #[test]
+    fn only_publish_verified_media() -> Result<()> {
+        let root = env::temp_dir().join(id());
+        std::fs::create_dir_all(root.join("extras"))?;
+        let plan = Plan {
+            files: vec![
+                ("movie.mp4".into(), 3),
+                ("extras/file.nfo".into(), 3),
+                ("movie.srt".into(), 3),
+            ],
+            hash: id(),
+            raw: String::new(),
+        };
+        plan.check()?;
+        for (f, _) in &plan.files {
+            std::fs::write(root.join(f), b"abc")?;
+        }
+        strip_companions(&root, &plan)?;
+        assert!(!root.join("extras").exists());
+        assert!(root.join("movie.srt").exists());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
     #[test]
     fn reject_other_inputs() {
@@ -287,9 +380,11 @@ mod local_bt {
             b"d4:infod6:lengthi3e4:name8:test.mp412:piece lengthi16384e6:pieces20:".to_vec();
         raw.extend_from_slice(&Sha1::digest(data));
         raw.extend_from_slice(b"ee");
+        let expected = format!("{:x}", Sha1::digest(&raw[7..raw.len() - 1]));
         let source = STANDARD.encode(raw);
         let plan = inspect(&session, &source).await?;
         assert_eq!(plan.total(), 3);
+        assert_eq!(plan.hash, expected);
         let job = id();
         let path = dir.join(&job);
         std::fs::create_dir(&path)?;

@@ -18,7 +18,33 @@ fn primary(plan: &Plan, target: &str) -> anyhow::Result<String> {
     Ok(file.context("no playable video")?.0.clone())
 }
 
-fn destination(base: &FsPath, target: &str, title: &str) -> anyhow::Result<PathBuf> {
+// Preserve legacy manually named folders. Only the IMDb-tagged request format is grouped.
+pub(super) fn series_parts(title: &str) -> Option<(&str, &str, Option<&str>)> {
+    static SERIES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(.+ \[imdbid-tt[0-9]{7,10}\]) S([0-9]{2,4})(?:E([0-9]{2,4}))?$")
+            .unwrap()
+    });
+    let parts = SERIES.captures(title)?;
+    Some((
+        parts.get(1)?.as_str(),
+        parts.get(2)?.as_str(),
+        parts.get(3).map(|v| v.as_str()),
+    ))
+}
+pub(super) fn relative(target: &str, title: &str) -> PathBuf {
+    if target == "Series"
+        && let Some((show, season, episode)) = series_parts(title)
+    {
+        let mut path = PathBuf::from(show).join(format!("Season {season}"));
+        if let Some(e) = episode {
+            path.push(format!("S{season}E{e}"));
+        }
+        path
+    } else {
+        PathBuf::from(title)
+    }
+}
+pub(super) fn destination(base: &FsPath, target: &str, title: &str) -> anyhow::Result<PathBuf> {
     ensure!(valid_name(title) && matches!(target, "Movies" | "Series"));
     let dir = base
         .parent()
@@ -26,7 +52,15 @@ fn destination(base: &FsPath, target: &str, title: &str) -> anyhow::Result<PathB
         .join("library")
         .join(target);
     ensure!(dir.canonicalize()? == dir && dir.is_dir());
-    Ok(dir.join(title))
+    let dest = dir.join(relative(target, title));
+    for parent in dest.ancestors().skip(1).take_while(|x| *x != dir) {
+        match parent.symlink_metadata() {
+            Ok(m) => ensure!(m.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(dest)
 }
 
 // A crash can happen after the atomic move and before the SQLite commit.
@@ -42,8 +76,12 @@ pub(super) fn publish(
     ensure!(key(job).is_ok());
     let path = base.join(job);
     let dest = destination(base, target, title)?;
-    let file = primary(plan, target)?;
-    inspect_tree(&path, plan, true)?;
+    let media = plan.media_only();
+    let file = primary(&media, target)?;
+    inspect_tree(&path, &media, true)?;
+    let parent = dest.parent().context("parent")?;
+    std::fs::create_dir_all(parent)?;
+    ensure!(parent.canonicalize()? == parent);
     let info = path.symlink_metadata()?;
     let tx = db.transaction()?;
     tx.execute(
@@ -90,7 +128,7 @@ pub(super) fn recover(db: &Connection, base: &FsPath) -> anyhow::Result<()> {
             let dest = destination(base, &target, &title)?;
             let m = dest.symlink_metadata()?;
             ensure!(m.is_dir() && m.dev() == dev && m.ino() == ino);
-            inspect_tree(&dest, &plan, true)
+            inspect_tree(&dest, &plan.media_only(), true)
         })();
         if matched.is_ok() {
             db.execute(
@@ -186,6 +224,19 @@ pub(super) async fn poll(s: &Server, u: User, paths: HashMap<PathBuf, String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn series_grouping() {
+        let key = "Show (2020) [imdbid-tt1234567]";
+        for (tag, sub) in [("S01", "Season 01"), ("S02E03", "Season 02/S02E03")] {
+            let title = format!("{key} {tag}");
+            assert_eq!(relative("Series", &title), PathBuf::from(key).join(sub));
+            assert_eq!(relative("Movies", &title), PathBuf::from(title));
+        }
+        assert_eq!(
+            relative("Series", "Manual S01"),
+            PathBuf::from("Manual S01")
+        );
+    }
     #[test]
     fn match_by_authorized_path_only() {
         let path = "/films/Test/Test.mp4";
