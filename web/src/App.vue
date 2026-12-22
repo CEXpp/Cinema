@@ -169,7 +169,9 @@ watch([tab, query, genre, sort, watched, year, studio], () => {
   loading.value = tab.value !== 'transfer';
   timer = window.setTimeout(() => browse(), query.value ? 240 : 0);
 });
-function go(id: string) {
+const onlineTerm = ref('');
+function go(id: string, online = '') {
+  onlineTerm.value = online;
   filterOpen.value = false;
   clearFilters();
   profile.value = false;
@@ -460,7 +462,7 @@ function missing(e: Event) {
           :aria-current="tab === 'transfer' ? 'page' : undefined"
           @click="go('transfer')"
         >
-          资源
+          点片
         </button>
       </nav>
       <button class="icon account" aria-label="账号设置" title="设置" @click="profile = true">
@@ -493,7 +495,12 @@ function missing(e: Event) {
       <div v-if="error" class="notice" role="alert">
         {{ error }}<button @click="browse()">重试</button>
       </div>
-      <Transfers v-if="tab === 'transfer' && user.request" :admin="user.admin" @play="openPlayback" />
+      <Transfers
+        v-if="tab === 'transfer' && user.request"
+        :initial="onlineTerm"
+        :admin="user.admin"
+        @play="openPlayback"
+      />
       <template v-else-if="isHome">
         <CinemaHome
           :key="homeVersion"
@@ -515,9 +522,24 @@ function missing(e: Event) {
         </div>
       </template>
       <template v-else>
-        <div class="history-chips" v-if="isSearch && recentQueries.length">
+        <div
+          class="history-chips"
+          v-if="isSearch && (recentQueries.length || (user.request && queryReady))"
+        >
+          <button
+            class="primary"
+            v-if="user.request && queryReady"
+            @click="go('transfer', query.trim())"
+          >
+            在线点片 · {{ query.trim().slice(0, 20) }}
+          </button>
           <button v-for="term in recentQueries" :key="term" @click="query = term">{{ term }}</button>
-          <button class="danger" aria-label="清除搜索记录" @click="recentQueries = []">
+          <button
+            v-if="recentQueries.length"
+            class="danger"
+            aria-label="清除搜索记录"
+            @click="recentQueries = []"
+          >
             <Trash2 />
           </button>
         </div>

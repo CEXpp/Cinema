@@ -98,7 +98,27 @@ struct Plan {
     raw: String,
     files: Vec<(String, u64)>,
 }
+fn companion(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "nfo" | "txt" | "jpg" | "jpeg" | "png" | "sfv"
+        )
+    })
+}
 impl Plan {
+    fn media_only(&self) -> Self {
+        Self {
+            files: self
+                .files
+                .iter()
+                .filter(|(name, _)| !companion(name))
+                .cloned()
+                .collect(),
+            hash: String::new(),
+            raw: String::new(),
+        }
+    }
     fn check(&self) -> anyhow::Result<()> {
         ensure!(!self.files.is_empty() && self.files.len() <= 4096);
         let mut video = false;
@@ -120,6 +140,7 @@ impl Plan {
             {
                 "mkv" | "mp4" | "m4v" | "mov" | "webm" | "avi" | "ts" | "m2ts" => video = true,
                 "srt" | "ass" | "ssa" | "vtt" => {}
+                _ if companion(name) && *n <= 4 * 1024 * 1024 => {}
                 _ => anyhow::bail!("unsupported file"),
             }
             ensure!(*n > 0);
@@ -402,7 +423,11 @@ async fn list(State(s): State<App>, h: HeaderMap) -> Api {
                 && matches!(target.as_str(), "Movies" | "Series")
                 && file.split('/').all(valid_name)
             {
-                let folder = s.media.join("library").join(&target).join(&title);
+                let folder = s
+                    .media
+                    .join("library")
+                    .join(&target)
+                    .join(library::relative(&target, &title));
                 let path = folder.join(file);
                 if library::same_folder(&folder, row.get(7)?, row.get(8)?)
                     && path.is_file()
@@ -433,6 +458,9 @@ struct Input {
 }
 async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -> Api {
     let (user, _) = requester(&s, &h).await?;
+    if input.source.starts_with("ia-") || input.source.starts_with("discard:") {
+        return Err(INVALID);
+    }
     let q = queue(&s)?;
     let mut r = q
         .connect(Command {
@@ -489,13 +517,15 @@ async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>
     let p = &prev.plan;
     let job = id();
     let run = id();
-    let dest = q
-        .base
-        .parent()
-        .ok_or(TRANSFER)?
-        .join("library")
-        .join(&c.target)
-        .join(&c.title);
+    let dest = library::destination(&q.base, &c.target, &c.title).map_err(|_| TRANSFER)?;
+    if let Some((show, season, _)) = library::series_parts(&c.title)
+        && c.target == "Series"
+    {
+        let pack = format!("{show} S{season}");
+        if st.db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE target='Series' AND (title=?1 OR (?1=?2 AND substr(title,1,length(?1)+1)=?1||'E')) AND state NOT IN ('removed','discarded'))",params![pack,c.title],|r|r.get::<_,bool>(0))?{
+            return Err(Fault(StatusCode::CONFLICT,"该季已有整季或分集任务，请查看下载记录"));
+        }
+    }
     if dest.try_exists().map_err(|_|TRANSFER)? || st.db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE title=?1 AND target=?2 AND (state IN ('queued','running','stopping','paused','error','cancelled','imported','importing') OR (state='archived' AND hash!=id)))",params![c.title,c.target],|r|r.get::<_,bool>(0))?{
         return Err(Fault(StatusCode::CONFLICT,"已存在同名目录或任务，请更换名称"));
     }

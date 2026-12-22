@@ -21,8 +21,12 @@ class Worker(socketserver.StreamRequestHandler):
     def handle(self):
         request = json.loads(self.rfile.readline())
         name, source = request["job"], request["source"]
+        if source.startswith("ia-online:"):
+            args = json.loads(source[10:])
+            assert not name and args["query"] == "材质" and args["kind"] == "series"
+            return self.reply(dict(items=[dict(id="tt1234567", name="Fixture")]))
         if not name:
-            return self.reply(dict(hash="demo", raw=source, files=[["fixture.mp4", 6]]))
+            return self.reply(dict(hash=source, raw=source, files=[["fixture.mp4", 6]]))
         folder = jf.root / "incoming" / name
         path = folder / "fixture.mp4"
         if source.startswith("discard:"):
@@ -98,6 +102,7 @@ def idle(code):
 def test():
     start()
     idle(0)
+    assert api("discover", dict(kind="series", query="材质"))["items"][0]["name"] == "Fixture"
     job = confirm("Temp")["id"]
     wait_for(job, "running")
     idle(75)
@@ -128,6 +133,20 @@ def test():
     assert not (jf.root / "incoming" / job).exists()
     api("jobs/" + job + "/forget", {})
     assert not api("jobs")["jobs"] and movie.read_bytes() == b"123456"
+    series = "Fixture (2020) [imdbid-tt1234567]"
+    for tag in ["S01E01", "S01E02", "S02"]:
+        plan = api("preview", dict(source=tag))
+        job = api("jobs", dict(preview=plan["preview"], title=series+" "+tag,
+                               target="Series", authorized=True))["id"]
+        wait_for(job, "imported")
+        folder = jf.root / "library/Series" / series / ("Season " + tag[1:3])
+        if "E" in tag:
+            folder /= tag
+        assert (folder / "fixture.mp4").read_bytes() == b"123456"
+    for tag in ["S01", "S02E01"]:
+        plan = api("preview", dict(source=tag))
+        api("jobs", dict(preview=plan["preview"], title=series+" "+tag,
+                         target="Series", authorized=True), 409)
     print("Queue, idle gate, restart, cleanup, import and library matching passed")
 
 
@@ -136,6 +155,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         jf.root, jf.video, jf.playing = Path(tmp), b"123456", False
         (jf.root / "library/Movies").mkdir(parents=True)
+        (jf.root / "library/Series").mkdir()
         (jf.root / "incoming").mkdir()
         addr = f"127.0.0.1:{jf.port()}"
         origin = "http://" + addr

@@ -1,5 +1,6 @@
 //! Discovery and transfer run only in the isolated worker. The UI never supplies a URL.
 use super::*;
+mod online;
 use anyhow::{Result as Checked, bail};
 use reqwest::{Url, redirect::Policy};
 use sha1::{Digest, Sha1};
@@ -15,7 +16,9 @@ struct Search {
     identifier: Option<String>,
 }
 pub(super) fn routes() -> Router<App> {
-    Router::new().route("/api/catalog", post(search))
+    Router::new()
+        .route("/api/catalog", post(search))
+        .route("/api/discover", post(online::endpoint))
 }
 async fn search(State(s): State<App>, h: HeaderMap, Json(input): Json<Search>) -> Api {
     requester(&s, &h).await?;
@@ -24,7 +27,10 @@ async fn search(State(s): State<App>, h: HeaderMap, Json(input): Json<Search>) -
         (None, Some(i)) if identifier(&i) => format!("ia-show:{i}"),
         _ => return Err(INVALID),
     };
-    let mut r = queue(&s)?
+    exchange(&s, source, UNAVAILABLE).await
+}
+async fn exchange(s: &Server, source: String, error: Fault) -> Api {
+    let mut r = queue(s)?
         .connect(Command {
             source,
             limits: Limits::default(),
@@ -33,11 +39,11 @@ async fn search(State(s): State<App>, h: HeaderMap, Json(input): Json<Search>) -
             reserve: 0,
         })
         .await
-        .map_err(|_| UNAVAILABLE)?;
+        .map_err(|_| Fault(error.0, error.1))?;
     let out = tokio::time::timeout(Duration::from_secs(25), recv::<Value, _>(&mut r))
         .await
-        .map_err(|_| UNAVAILABLE)?
-        .map_err(|_| UNAVAILABLE)?;
+        .map_err(|_| Fault(error.0, error.1))?
+        .map_err(|_| Fault(error.0, error.1))?;
     Ok(Json(out))
 }
 
@@ -318,6 +324,10 @@ pub(super) async fn serve(
     base: &FsPath,
     limit: u64,
 ) -> Checked<()> {
+    if let Some(data) = cmd.source.strip_prefix("ia-online:") {
+        ensure!(cmd.job.is_empty());
+        return send(conn, &online::resolve(data).await?).await;
+    }
     let c = client()?;
     let source = &cmd.source;
     if let Some(q) = source.strip_prefix("ia-query:") {
