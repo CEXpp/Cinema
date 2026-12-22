@@ -9,16 +9,19 @@ flock -n 9
 test -f .env
 test -f compose.yaml
 previous=$(docker compose images -q cinema | head -1)
-test -n "$previous" || { echo 'Initial provisioning required' >&2; exit 1; }
+if [[ -z "$previous" ]]; then
+  test -f .initial-release && test "$(cat .initial-release)" = "$rev" || { echo 'Initial provisioning required' >&2; exit 1; }
+fi
 docker load
 docker image inspect "cinema:$rev" >/dev/null
-docker tag "$previous" cinema:previous
+if [[ -n "$previous" ]]; then docker tag "$previous" cinema:previous; fi
 switch() {
   CINEMA_IMAGE="$1" docker compose up -d --pull never --no-deps --wait --wait-timeout 75 transfer cinema
 }
 if ! switch "cinema:$rev"; then
-  switch cinema:previous
+  if [[ -n "$previous" ]]; then switch cinema:previous; fi
   exit 1
 fi
 docker tag "cinema:$rev" cinema:local
+if [[ -f .initial-release ]]; then mv -n .initial-release .provisioned; fi
 echo "Activated $rev"

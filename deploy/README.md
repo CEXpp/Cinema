@@ -69,6 +69,18 @@ docker compose -f compose.yaml -f compose.clients.yaml up -d --wait
 
 推送与拉取请求只运行构建和测试。首次部署和网关配置需要独立完成。后续工作流只切换 Cinema 和 transfer 两个容器的镜像，保留服务器上的 Compose、Jellyfin、证书与数据。若变更配置或数据结构，请在发布前另外审核兼容性并备份。
 
+默认从维护者电脑发布。无需将 SSH 私钥交给 GitHub。审核通过后，Actions 校验镜像并生成绑定本次运行、提交和文件摘要的回执。此模式中 Actions 成功只代表发布已批准，实际部署结果由本机命令和服务器验收确认。
+
+在已安装 gh、Python 3 和 OpenSSH 的电脑上登录 gh，使用已固定 SSH 主机密钥的连接。将 `cinema-release` 安装到服务器的 `/usr/local/sbin/cinema-release`，由管理员管理。新机器首次从流水线安装时，先完成目录、配置、证书及 Jellyfin 初始化。将批准的完整提交号单独一行写入服务器 `/opt/cinema/.initial-release`，仅首次安装需要。使用下面的命令，替换示例参数。
+
+```sh
+python3 deploy/release-local.py --repo OWNER/REPO --run RUN_ID --host SSH_ALIAS
+```
+
+脚本核对运行状态、审批人、当前 main、回执和镜像摘要，通过 SSH 发送到已有的主机。可用 `--identity` 和 `--known-hosts` 指定本地文件。需要可运行发布脚本的主机管理账号。
+
+也可以单独配置 Actions 直连 SSH。配置环境后执行以下流程，已配置 `DEPLOY_HOST` 时不再需要手动运行本地命令。
+
 1. 在个人仓库创建 `production` 环境，指定仓库所有者为唯一必审人，禁止管理员绕过，仅允许 `main` 分支。个人维护者需要允许自己审核手动发起的申请。
 2. 在主机上将 `cinema-release` 安装为只允许受信管理员修改的可执行文件，例如 `/usr/local/sbin/cinema-release`。发布用户需能操作 Docker 和读取部署配置，此权限很高。使用独立密钥，在该用户的 `authorized_keys` 为对应公钥添加 `restrict,command="/usr/local/sbin/cinema-release"` 前缀。不要给该密钥交互式 shell。
 3. 只在 `production` 环境配置 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_KEY`、`DEPLOY_KNOWN_HOSTS`，可选 `DEPLOY_PORT`（默认 22）。通过可信渠道核对 SSH 主机指纹。不得在仓库、工作流参数、聊天或日志中粘贴私钥。
