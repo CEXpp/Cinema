@@ -1,0 +1,404 @@
+<script setup lang="ts">
+import { onMounted, onBeforeUnmount, ref, computed } from 'vue';
+import {
+  ArrowLeft,
+  Play,
+  Pause,
+  Volume2,
+  VolumeX,
+  Maximize,
+  PictureInPicture2,
+  Settings2,
+  RotateCcw,
+  RotateCw,
+} from 'lucide-vue-next';
+import { api, clock, size, title, type Playback } from './api';
+const props = defineProps<{ playback: Playback }>();
+const close = defineEmits<{ exit: [] }>();
+const { item, sid, sources } = props.playback;
+const video = ref<HTMLVideoElement>(),
+  root = ref<HTMLDialogElement>();
+const current = ref(item.position),
+  duration = ref(item.duration),
+  playing = ref(false),
+  seeking = ref(false),
+  settings = ref(false),
+  visible = ref(true),
+  problem = ref(''),
+  msg = ref('');
+const sourceIndex = ref(0),
+  source = computed(() => sources[sourceIndex.value]!);
+const volume = ref(1),
+  muted = ref(false),
+  speed = ref(1),
+  subtitle = ref(''),
+  track = ref(''),
+  subsize = ref(100);
+const pip = !!document.pictureInPictureEnabled;
+type AudioList = Array<{ enabled: boolean; label: string; language: string }>;
+const audio = ref<string[]>([]);
+let started = false,
+  ending = false,
+  hide = 0,
+  timer = 0,
+  generation = 0,
+  epoch = 0;
+let sequence = Promise.resolve();
+function notify(event: 'start' | 'progress' | 'stop') {
+  const v = video.value;
+  if (!started || !v || ending) return sequence;
+  const version = epoch;
+  const body = { event, sid, source: source.value.id, position: v.currentTime, paused: v.paused };
+  sequence = sequence.then(async () => {
+    if (version !== epoch && event === 'progress') return;
+    try {
+      await api('events/' + item.id, body, 'POST', true);
+      if (msg.value === '进度暂未同步') msg.value = '';
+    } catch {
+      msg.value = '进度暂未同步';
+    }
+  });
+  return sequence;
+}
+function toggle() {
+  const v = video.value;
+  if (v?.paused)
+    v.play().catch(() => {
+      if (v.error) failed();
+    });
+  else v?.pause();
+}
+function seek(t: number) {
+  const v = video.value;
+  if (v && v.readyState >= 1) v.currentTime = Math.max(0, Math.min(t, duration.value));
+}
+function controls() {
+  visible.value = true;
+  clearTimeout(hide);
+  hide = window.setTimeout(() => {
+    if (playing.value && !settings.value && !seeking.value) visible.value = false;
+  }, 2800);
+}
+function active() {
+  playing.value = true;
+  problem.value = '';
+  controls();
+  if (!started) {
+    started = true;
+    notify('start');
+  } else notify('progress');
+}
+function paused() {
+  playing.value = false;
+  controls();
+  notify('progress');
+}
+function failed() {
+  problem.value =
+    '当前浏览器无法播放这个版本。请检查网络、尝试其他版本或使用兼容客户端。服务器不会自动转码。';
+}
+function full() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else
+    root.value
+      ?.querySelector('.screen')
+      ?.requestFullscreen()
+      .catch(() => (msg.value = '此设备不支持全屏'));
+}
+function key(e: KeyboardEvent) {
+  if (
+    e.target instanceof HTMLInputElement ||
+    e.target instanceof HTMLSelectElement ||
+    e.ctrlKey ||
+    e.metaKey ||
+    e.altKey
+  )
+    return;
+  const v = video.value;
+  if (!v) return;
+  if (e.key === ' ' && e.target instanceof HTMLButtonElement) return;
+  switch (e.key.toLowerCase()) {
+    case 'escape':
+      if (settings.value) settings.value = false;
+      else exit();
+      break;
+    case ' ':
+    case 'k':
+      toggle();
+      break;
+    case 'arrowright':
+      seek(v.currentTime + 10);
+      break;
+    case 'arrowleft':
+      seek(v.currentTime - 10);
+      break;
+    case 'f':
+      full();
+      break;
+    case 'm':
+      v.muted = !v.muted;
+      break;
+    case 'arrowup':
+      v.volume = Math.min(1, v.volume + 0.05);
+      break;
+    case 'arrowdown':
+      v.volume = Math.max(0, v.volume - 0.05);
+      break;
+    default:
+      return;
+  }
+  controls();
+  e.preventDefault();
+}
+function failedSub() {
+  msg.value = '字幕读取失败，可尝试选择电脑里的 SRT / VTT 文件';
+}
+async function setSub(file?: File) {
+  const ver = ++generation;
+  if (track.value) URL.revokeObjectURL(track.value);
+  track.value = '';
+  msg.value = '';
+  if (!file && subtitle.value === '') return;
+  try {
+    let text = '';
+    if (file) {
+      if (file.size > 4_000_000) throw Error();
+      text = await file.text();
+    } else {
+      const r = await fetch('/api/sub/' + item.id + '/' + source.value.id + '/' + subtitle.value);
+      if (!r.ok) throw Error();
+      text = await r.text();
+    }
+    if (ver !== generation) return;
+    text = text.replace(/^\uFEFF/, '').replace(/\r/g, '');
+    if (!text.startsWith('WEBVTT'))
+      text = 'WEBVTT\n\n' + text.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+    if (!text.includes('-->')) throw Error();
+    track.value = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
+  } catch {
+    failedSub();
+  }
+}
+function chooseFile(e: Event) {
+  const file = (e.target as HTMLInputElement).files?.[0];
+  if (file) {
+    subtitle.value = 'local';
+    setSub(file);
+  }
+}
+function audioTracks() {
+  return (video.value as (HTMLVideoElement & { audioTracks?: AudioList }) | undefined)?.audioTracks;
+}
+function changeAudio(n: number) {
+  const list = audioTracks();
+  if (list) Array.from(list).forEach((a, i) => (a.enabled = i === n));
+}
+let startAt = item.position;
+function setup() {
+  const v = video.value!;
+  duration.value = v.duration;
+  seek(startAt);
+  v.playbackRate = speed.value;
+  v.volume = volume.value;
+  v.muted = muted.value;
+  audio.value = Array.from(audioTracks() || []).map(
+    (t, i) => t.label || t.language || '音轨 ' + (i + 1),
+  );
+  const sub = source.value.subs.find((t) => /简体|简中|中文|chi|zho|chs/i.test(t.title));
+  subtitle.value = sub ? String(sub.index) : '';
+  setSub();
+  v.play().catch(() => controls());
+}
+async function switchSource(n: number) {
+  if (n === sourceIndex.value) return;
+  startAt = video.value?.currentTime || 0;
+  video.value?.pause();
+  await notify('stop');
+  epoch++;
+  started = false;
+  problem.value = '';
+  sourceIndex.value = n;
+}
+function background() {
+  if (document.hidden) notify('progress');
+}
+function unload() {
+  notify('stop');
+}
+async function exit() {
+  if (ending) return;
+  video.value?.pause();
+  const done = notify('stop');
+  ending = true;
+  if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+  await Promise.race([done, new Promise((r) => setTimeout(r, 1500))]);
+  close('exit');
+}
+onMounted(() => {
+  root.value?.showModal();
+  window.addEventListener('keydown', key);
+  document.addEventListener('visibilitychange', background);
+  window.addEventListener('pagehide', unload);
+  timer = window.setInterval(() => {
+    if (playing.value) notify('progress');
+  }, 10000);
+});
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  clearTimeout(hide);
+  generation++;
+  window.removeEventListener('keydown', key);
+  document.removeEventListener('visibilitychange', background);
+  window.removeEventListener('pagehide', unload);
+  if (track.value) URL.revokeObjectURL(track.value);
+});
+</script>
+
+<template>
+  <dialog
+    ref="root"
+    class="player"
+    :class="{ hiddenControls: !visible }"
+    @pointermove="controls"
+    @touchstart="controls"
+    @focusin="controls"
+    @cancel.prevent="exit"
+    :style="{ '--subsize': subsize + '%' }"
+    aria-label="原画播放器"
+  >
+    <div class="screen" style="width: 100%; height: 100%; background: #000">
+      <video
+        :key="source.id"
+        ref="video"
+        :src="'/api/file/' + item.id + '/' + source.id"
+        playsinline
+        preload="auto"
+        @loadedmetadata="setup"
+        @timeupdate="!seeking && (current = video!.currentTime)"
+        @playing="active"
+        @pause="paused"
+        @seeked="notify('progress')"
+        @ended="exit"
+        @error="failed"
+        @volumechange="
+          volume = video!.volume;
+          muted = video!.muted;
+        "
+        @click="toggle"
+        @dblclick="full"
+      >
+        <track
+          v-if="track"
+          :key="track"
+          :src="track"
+          kind="subtitles"
+          label="字幕"
+          default
+          @error="failedSub"
+        />
+      </video>
+      <div class="control-top">
+        <button aria-label="返回片库" @click="exit"><ArrowLeft /></button
+        ><strong>{{ title(item) }}</strong
+        ><small>原画直放</small>
+      </div>
+      <p v-if="problem || msg" class="video-error" role="alert">{{ problem || msg }}</p>
+      <button
+        v-if="!playing && !problem && !settings"
+        class="center-play"
+        aria-label="开始播放"
+        @click="toggle"
+      >
+        <Play fill="currentColor" />
+      </button>
+      <div v-if="settings" class="settings">
+        <strong>播放设置</strong>
+        <p>
+          {{ source.container?.toUpperCase() }} · {{ source.codec?.toUpperCase() }} ·
+          {{ source.height }}p · {{ size(source.size) }}
+        </p>
+        <label v-if="sources.length > 1"
+          >影片版本<select
+            :value="sourceIndex"
+            @change="switchSource(Number(($event.target as HTMLSelectElement).value))"
+          >
+            <option v-for="(v, n) in sources" :key="v.id" :value="n">
+              {{ v.name || v.height + 'p' }}
+            </option>
+          </select></label
+        >
+        <label v-if="audio.length > 1"
+          >音轨<select @change="changeAudio(Number(($event.target as HTMLSelectElement).value))">
+            <option v-for="(a, n) in audio" :key="n" :value="n">{{ a }}</option>
+          </select></label
+        >
+        <label
+          >字幕<select v-model="subtitle" @change="setSub()">
+            <option value="">关闭</option>
+            <option v-if="subtitle === 'local'" value="local">本机字幕</option>
+            <option v-for="t in source.subs" :key="t.index" :value="String(t.index)">
+              {{ t.title }}
+            </option>
+          </select></label
+        >
+        <label>本机字幕<input type="file" accept=".srt,.vtt" @change="chooseFile" /></label>
+        <label
+          >字幕大小<input type="range" min="70" max="175" step="5" v-model.number="subsize"
+        /></label>
+        <label
+          >播放速度<select v-model.number="speed" @change="video!.playbackRate = speed">
+            <option v-for="x in [0.75, 1, 1.25, 1.5, 2]" :key="x" :value="x">{{ x }} ×</option>
+          </select></label
+        >
+      </div>
+      <div class="controls">
+        <input
+          aria-label="播放进度"
+          type="range"
+          :max="duration || 0"
+          min="0"
+          step="0.1"
+          v-model.number="current"
+          @input="seeking = true"
+          @change="
+            seeking = false;
+            seek(current);
+          "
+          @pointercancel="seeking = false"
+        />
+        <div class="tools">
+          <button :aria-label="playing ? '暂停' : '播放'" @click="toggle">
+            <Pause v-if="playing" /><Play v-else fill="currentColor" />
+          </button>
+          <button aria-label="快退十秒" @click="seek(current - 10)"><RotateCcw /></button>
+          <button aria-label="快进十秒" @click="seek(current + 10)"><RotateCw /></button>
+          <span>{{ clock(current) }} / {{ clock(duration) }}</span>
+          <button aria-label="静音" @click="video!.muted = !muted">
+            <VolumeX v-if="muted" /><Volume2 v-else />
+          </button>
+          <input
+            class="vol"
+            type="range"
+            aria-label="音量"
+            min="0"
+            max="1"
+            step=".01"
+            :value="volume"
+            @input="video!.volume = Number(($event.target as HTMLInputElement).value)"
+          />
+          <button
+            v-if="pip"
+            aria-label="画中画"
+            @click="video?.requestPictureInPicture().catch(() => (msg = '暂不支持画中画'))"
+          >
+            <PictureInPicture2 />
+          </button>
+          <button aria-label="播放设置" :aria-expanded="settings" @click="settings = !settings">
+            <Settings2 />
+          </button>
+          <button aria-label="全屏" @click="full"><Maximize /></button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+</template>

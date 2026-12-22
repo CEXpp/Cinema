@@ -1,0 +1,59 @@
+# Cinema
+
+一套为家庭自托管的中文影院。用浏览器打开自己的片库，在手机、平板和电视上使用兼容 Jellyfin 的客户端，按账号同步收藏和观看进度。
+
+## 功能
+
+- 自研的 Vue 3 首页、海报墙、最近入库、继续观看、电影、剧集、选集、收藏和片库搜索。
+- 自研播放器支持原画直放、拖动、快进快退、倍速、全屏、画中画、版本选择、外挂 SRT / VTT 和本机字幕。可用音轨取决于浏览器暴露的能力。
+- Rust 服务内嵌网页，代理 Jellyfin 用户认证、媒体查询、HTTP Range 和播放进度。浏览器只持有 HttpOnly 会话 Cookie。重启服务或 12 小时后需要重新登录。
+- 管理员可手动预览公开 BT v1 种子或磁力链接，检查文件和剩余空间，再确认下载。支持单任务排队、暂停、恢复、取消并保留文件、同盘入库和请求刷新媒体库。
+- Docker Compose 提供网页入口、Jellyfin、独立的下载进程和可选的原生客户端入口。普通推送只运行持续集成。
+
+**当前是开发预览版。** 网页只请求原始媒体文件，解码由设备负责。没有内置浏览器本地转码器。设备不支持某种封装、视频、音频或字幕时，请改用兼容客户端或已有的其他版本。原生客户端入口启用前，须在 Jellyfin 禁用每个用户的视频转码、音频转码和重封装。
+
+仅连接家庭专用 Jellyfin 实例。请勿将需要隔离的私人内容挂载到该实例。当前尚未提供独立私人库、跨站资源搜索、在线删除和回收站。
+
+## 开始使用
+
+已有 Jellyfin 的用户可以先在本机只启动网页和 Rust 服务。以下示例在 Linux 运行，容器通过主机网络连接本机 Jellyfin。请保持默认回环监听。
+
+```sh
+docker build -t cinema:local .
+docker run --rm --network host cinema:local
+```
+
+打开 [本地影院](http://127.0.0.1:8080/)，用 Jellyfin 用户登录。默认上游为 `http://127.0.0.1:8096`，可通过 `CINEMA_JELLYFIN_URL` 指定可信的内网服务。此模式不启用下载。服务器外挂字幕需要挂载和 Jellyfin 完全一致的媒体库路径。
+
+完整的初次安装、原生客户端、生产审批、备份与恢复见 [Docker 部署指南](deploy/README.md)。
+
+## 开发
+
+使用 Linux 或 WSL、Rust stable、C 编译器、Node.js 22.12+、npm、Python 3.10+。先构建网页，再编译 Rust。
+
+```sh
+(cd web && npm ci --ignore-scripts && npm run build)
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+python3 tests/integration.py --binary target/debug/cinema
+cargo run --locked -- serve
+```
+
+集成测试在回环地址模拟 Jellyfin，验证登录、跨站请求保护、播放授权、分段请求、字幕、进度、点片预览和空间不足时的拒绝行为。测试不连接真实片库或外部下载节点。
+
+| 目录 | 作用 |
+| --- | --- |
+| `web/src` | 影院首页、播放器、点片界面 |
+| `src/main.rs` | 会话、路由、请求保护和内嵌资源 |
+| `src/media.rs` | Jellyfin 查询、原画代理与播放事件 |
+| `src/downloads.rs` | SQLite 队列、磁盘预占、入库 |
+| `src/downloads/engine.rs` | 通过 Unix 套接字通信的 librqbit 进程 |
+| `deploy` | Compose、TLS 入口和受限发布命令 |
+
+## 使用边界
+
+只处理有权使用、下载和分享的内容。预览磁力链接时会向 DHT 查询元数据，下载期间会上传已获取的分片。默认关闭 tracker 和局域网发现，不支持私有种子。磁力链接使用 40 位十六进制 BTIH。仅接受视频和字幕文件，最多 4096 个文件，种子元数据最多 2.8 MB。影片和合集均无固定容量上限。
+
+任务默认限速为下载 5 MiB/s、上传 512 KiB/s，连接上限 32。浏览、搜索、收藏及服务重启不会自动开始下载。运行中的任务在重启后转为暂停。已取消的任务可手动继续。不会自动删除影片或覆盖同名目录。

@@ -1,0 +1,5 @@
+# 仅在首次配置 Jellyfin 时叠加，常规启动不使用此文件。
+services:
+  jellyfin:
+    ports:
+      - "127.0.0.1:18096:8096/tcp"

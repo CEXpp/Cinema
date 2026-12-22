@@ -1,0 +1,23 @@
+# Native clients use a separate hostname and TLS certificate.
+services:
+  clients:
+    image: "${CADDY_IMAGE:-caddy:2-alpine}"
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    networks: [media]
+    depends_on: [jellyfin]
+    environment:
+      CINEMA_CLIENT_HOST: "${CINEMA_CLIENT_HOST:?Set CINEMA_CLIENT_HOST}"
+    ports:
+      - "${CINEMA_CLIENT_BIND_IP:-127.0.0.1}:8921:8921/tcp"
+    volumes:
+      - type: bind
+        source: ./caddy/Clients
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${CINEMA_ROOT}/client-tls"
+        target: /etc/cinema-tls
+        read_only: true
+        bind: {create_host_path: false}

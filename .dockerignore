@@ -1,0 +1,13 @@
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**/*.rs
+!web/
+web/*
+!web/index.html
+!web/package*.json
+!web/*.ts
+!web/tsconfig.json
+!web/src/
+!web/src/**

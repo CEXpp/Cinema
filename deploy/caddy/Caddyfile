@@ -1,0 +1,8 @@
+{
+    auto_https off
+}
+
+https://{$CINEMA_HOST}:8920 {
+    tls /etc/cinema-tls/fullchain.pem /etc/cinema-tls/privkey.pem
+    reverse_proxy cinema:8080
+}

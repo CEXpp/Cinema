@@ -1,0 +1,6 @@
+.env
+.env.*
+!.env.example
+image/cinema
+secrets/
+tls/

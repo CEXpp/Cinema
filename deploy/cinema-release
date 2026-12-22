@@ -1,0 +1,24 @@
+#!/bin/bash
+# Install on the server as a forced SSH command, outside the writable project.
+set -euo pipefail
+[[ "${SSH_ORIGINAL_COMMAND:-}" =~ ^cinema-release\ ([0-9a-f]{40})$ ]] || exit 1
+rev=${BASH_REMATCH[1]}
+cd /opt/cinema
+exec 9>.release.lock
+flock -n 9
+test -f .env
+test -f compose.yaml
+previous=$(docker compose images -q cinema | head -1)
+test -n "$previous" || { echo 'Initial provisioning required' >&2; exit 1; }
+docker load
+docker image inspect "cinema:$rev" >/dev/null
+docker tag "$previous" cinema:previous
+switch() {
+  CINEMA_IMAGE="$1" docker compose up -d --pull never --no-deps --wait --wait-timeout 75 transfer cinema
+}
+if ! switch "cinema:$rev"; then
+  switch cinema:previous
+  exit 1
+fi
+docker tag "cinema:$rev" cinema:local
+echo "Activated $rev"

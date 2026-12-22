@@ -1,0 +1,126 @@
+name: cinema
+
+x-app: &app
+  image: "${CINEMA_IMAGE:-cinema:local}"
+  pull_policy: never
+  init: true
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,noexec,size=32m
+  stop_grace_period: 45s
+  healthcheck:
+    test: ["CMD", "cinema", "health"]
+    interval: 10s
+    timeout: 4s
+    retries: 4
+
+services:
+  cinema:
+    <<: *app
+    command: ["serve"]
+    user: "10001:10001"
+    environment:
+      CINEMA_LISTEN: "0.0.0.0:8080"
+      CINEMA_ORIGIN: "https://${CINEMA_HOST:?Set CINEMA_HOST in .env}:8920"
+      CINEMA_JELLYFIN_URL: "http://jellyfin:8096"
+      CINEMA_MEDIA_ROOT: /srv/cinema/family
+      CINEMA_STATE_DIR: /var/lib/cinema/family
+      CINEMA_TRANSFER_SOCKET: /run/cinema/transfer.sock
+      CINEMA_RESERVE_GIB: "${CINEMA_RESERVE_GIB:-10}"
+    depends_on:
+      jellyfin:
+        condition: service_started
+      transfer:
+        condition: service_started
+        required: false
+    networks: [frontend, media]
+    volumes:
+      - type: bind
+        source: "${CINEMA_ROOT:?Set CINEMA_ROOT in .env}/family"
+        target: /srv/cinema/family
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${CINEMA_ROOT}/state"
+        target: /var/lib/cinema/family
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${CINEMA_ROOT}/ipc"
+        target: /run/cinema
+        bind: {create_host_path: false}
+
+  transfer:
+    <<: *app
+    command: ["transfer"]
+    user: "10002:10001"
+    environment:
+      HOME: /tmp
+      CINEMA_INCOMING: /srv/cinema/family/incoming
+      CINEMA_TRANSFER_SOCKET: /run/cinema/transfer.sock
+    networks: [transfer_out]
+    volumes:
+      - type: bind
+        source: "${CINEMA_ROOT}/family/incoming"
+        target: /srv/cinema/family/incoming
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${CINEMA_ROOT}/ipc"
+        target: /run/cinema
+        bind: {create_host_path: false}
+
+  jellyfin:
+    image: "${JELLYFIN_IMAGE:-jellyfin/jellyfin:12.4}"
+    restart: unless-stopped
+    user: "10003:10003"
+    group_add: ["10001"]
+    security_opt: ["no-new-privileges:true"]
+    networks: [media]
+    volumes:
+      - type: bind
+        source: "${CINEMA_ROOT}/jellyfin/config"
+        target: /config
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${CINEMA_ROOT}/jellyfin/cache"
+        target: /cache
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${CINEMA_ROOT}/family/library"
+        target: /srv/cinema/family/library
+        read_only: true
+        bind: {create_host_path: false}
+
+  caddy:
+    image: "${CADDY_IMAGE:-caddy:2-alpine}"
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    networks: [frontend]
+    depends_on: [cinema]
+    environment:
+      CINEMA_HOST: "${CINEMA_HOST:?Set CINEMA_HOST in .env}"
+    ports:
+      - "${CINEMA_BIND_IP:-127.0.0.1}:8920:8920/tcp"
+    volumes:
+      - type: bind
+        source: ./caddy
+        target: /etc/caddy
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${CINEMA_ROOT}/tls"
+        target: /etc/cinema-tls
+        read_only: true
+        bind: {create_host_path: false}
+      - caddy_data:/data
+      - caddy_config:/config
+
+networks:
+  frontend: {}
+  media: {}
+  transfer_out: {}
+
+volumes:
+  caddy_data: {}
+  caddy_config: {}

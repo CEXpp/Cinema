@@ -1,0 +1,486 @@
+use super::*;
+use anyhow::{Context, ensure};
+use rusqlite::{Connection, params};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{os::unix::fs::MetadataExt, path::Path as FsPath};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
+mod engine;
+pub use engine::worker;
+
+const TRANSFER: Fault = Fault(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "下载服务不可用，或资源无效、缺少做种者、文件类型不受支持",
+);
+const SPACE: Fault = Fault(
+    StatusCode::CONFLICT,
+    "空间不足，请先手动清理磁盘或取消其他任务",
+);
+const STALE: Fault = Fault(
+    StatusCode::CONFLICT,
+    "任务已变更、重复或预览已过期，请刷新重试",
+);
+impl From<rusqlite::Error> for Fault {
+    fn from(_: rusqlite::Error) -> Self {
+        TRANSFER
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Command {
+    source: String,
+    job: String,
+    hash: String,
+    reserve: u64,
+}
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct Progress {
+    bytes: u64,
+    down: u64,
+    up: u64,
+    done: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct Plan {
+    hash: String,
+    raw: String,
+    files: Vec<(String, u64)>,
+}
+impl Plan {
+    fn check(&self) -> anyhow::Result<()> {
+        ensure!(!self.files.is_empty() && self.files.len() <= 4096);
+        let mut video = false;
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0u64;
+        for (name, n) in &self.files {
+            ensure!(
+                name.len() <= 900
+                    && name.split('/').count() <= 12
+                    && name.split('/').all(valid_name)
+                    && seen.insert(name)
+            );
+            match name
+                .rsplit_once('.')
+                .context("type")?
+                .1
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "mkv" | "mp4" | "m4v" | "mov" | "webm" | "avi" | "ts" | "m2ts" => video = true,
+                "srt" | "ass" | "ssa" | "vtt" => {}
+                _ => anyhow::bail!("unsupported file"),
+            }
+            ensure!(*n > 0);
+            total = total.checked_add(*n).context("size")?;
+        }
+        ensure!(video && total <= i64::MAX as u64);
+        Ok(())
+    }
+    fn total(&self) -> u64 {
+        self.files.iter().map(|f| f.1).sum()
+    }
+}
+fn valid_name(n: &str) -> bool {
+    !n.starts_with('.')
+        && !n.trim().is_empty()
+        && n.len() <= 240
+        && !n
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+fn inspect_tree(path: &FsPath, p: &Plan, complete: bool) -> anyhow::Result<()> {
+    ensure!(path.symlink_metadata()?.is_dir());
+    let mut expected: HashMap<_, _> = p
+        .files
+        .iter()
+        .map(|(n, len)| (path.join(n), *len))
+        .collect();
+    let mut stack = vec![path.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for e in dir.read_dir()? {
+            let name = e?.path();
+            let meta = name.symlink_metadata()?;
+            if meta.is_dir() {
+                ensure!(expected.keys().any(|f| f.starts_with(&name)));
+                stack.push(name);
+            } else {
+                ensure!(meta.is_file() && meta.nlink() == 1);
+                let size = expected.remove(&name).context("unexpected file")?;
+                ensure!(if complete {
+                    meta.len() == size
+                } else {
+                    meta.len() <= size
+                });
+            }
+        }
+    }
+    ensure!(!complete || expected.is_empty());
+    Ok(())
+}
+fn needed(path: &FsPath, p: &Plan) -> anyhow::Result<u64> {
+    if !path.try_exists()? {
+        return Ok(p.total());
+    }
+    inspect_tree(path, p, false)?;
+    let mut left = p.total();
+    for (name, n) in &p.files {
+        if let Ok(m) = path.join(name).symlink_metadata() {
+            left -= (*n).min(m.blocks() * 512)
+        }
+    }
+    Ok(left)
+}
+async fn send<T: Serialize>(s: &mut UnixStream, v: &T) -> anyhow::Result<()> {
+    let mut data = serde_json::to_vec(v)?;
+    data.push(b'\n');
+    s.write_all(&data).await?;
+    Ok(())
+}
+async fn recv<T: DeserializeOwned, S: tokio::io::AsyncRead + Unpin>(
+    r: &mut BufReader<S>,
+) -> anyhow::Result<T> {
+    let mut buf = vec![];
+    r.take(9_000_000).read_until(b'\n', &mut buf).await?;
+    ensure!(buf.last() == Some(&b'\n'));
+    Ok(serde_json::from_slice(&buf)?)
+}
+struct Preview {
+    owner: String,
+    created: Instant,
+    plan: Plan,
+}
+struct Store {
+    db: Connection,
+    previews: HashMap<String, Preview>,
+    progress: HashMap<String, Progress>,
+}
+pub struct Queue {
+    socket: String,
+    base: PathBuf,
+    reserve: u64,
+    store: Mutex<Store>,
+    slot: tokio::sync::Semaphore,
+}
+impl Queue {
+    pub fn open(media: &FsPath) -> anyhow::Result<Option<Self>> {
+        let Some(state) = env::var_os("CINEMA_STATE_DIR") else {
+            return Ok(None);
+        };
+        let socket = env::var("CINEMA_TRANSFER_SOCKET")?;
+        let reserve = env::var("CINEMA_RESERVE_GIB")
+            .unwrap_or_else(|_| "10".into())
+            .parse::<u64>()?
+            .checked_mul(1 << 30)
+            .context("reserve")?;
+        let base = media.join("incoming").canonicalize()?;
+        ensure!(base.metadata()?.dev() == media.join("library").metadata()?.dev());
+        let db = Connection::open(PathBuf::from(state).join("jobs.sqlite"))?;
+        db.execute_batch("BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, hash TEXT UNIQUE, title TEXT, target TEXT, size INTEGER, plan TEXT, state TEXT, run TEXT);
+    UPDATE jobs SET state='paused' WHERE state IN ('running','queued','stopping');
+    PRAGMA user_version=1; COMMIT;")?;
+        Ok(Some(Self {
+            socket,
+            base,
+            reserve,
+            store: Mutex::new(Store {
+                db,
+                previews: HashMap::new(),
+                progress: HashMap::new(),
+            }),
+            slot: tokio::sync::Semaphore::new(1),
+        }))
+    }
+    async fn connect(&self, c: Command) -> anyhow::Result<BufReader<UnixStream>> {
+        let mut s = UnixStream::connect(&self.socket).await?;
+        send(&mut s, &c).await?;
+        Ok(BufReader::new(s))
+    }
+    fn disk(&self, state: &Store, skip: &str) -> Result<Value> {
+        let mut reserved = 0u64;
+        let mut sql = state.db.prepare(
+            "SELECT id,plan FROM jobs WHERE state IN ('queued','running','stopping') AND id != ?1",
+        )?;
+        let rows = sql.query_map([skip], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (job, raw) = row?;
+            let p: Plan = serde_json::from_str(&raw).map_err(|_| TRANSFER)?;
+            reserved = reserved
+                .saturating_add(needed(&self.base.join(key(&job)?), &p).map_err(|_| TRANSFER)?);
+        }
+        let total = fs2::total_space(&self.base).map_err(|_| TRANSFER)?;
+        let free = fs2::available_space(&self.base).map_err(|_| TRANSFER)?;
+        Ok(
+            json!({"total":total,"free":free,"used":total-free,"reserve":self.reserve,"reserved":reserved,"available":free.saturating_sub(self.reserve).saturating_sub(reserved)}),
+        )
+    }
+    fn fit(&self, state: &Store, job: &str, p: &Plan) -> Result<()> {
+        let left = needed(&self.base.join(key(job)?), p).map_err(|_| TRANSFER)?;
+        let disk = self.disk(state, job)?;
+        if left > disk["available"].as_u64().unwrap_or(0)
+            || disk["free"].as_u64().unwrap_or(0) <= self.reserve
+        {
+            return Err(SPACE);
+        }
+        Ok(())
+    }
+}
+fn queue(s: &Server) -> Result<&Queue> {
+    s.jobs.as_ref().ok_or(DENIED)
+}
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/jobs", get(list).post(confirm))
+        .route("/api/preview", post(preview))
+        .route("/api/jobs/{job}/{action}", post(control))
+}
+async fn list(State(s): State<App>, h: HeaderMap) -> Api {
+    s.admin(&h).await?;
+    let q = queue(&s)?;
+    let state = q.store.lock().await;
+    let mut sql = state
+        .db
+        .prepare("SELECT id,title,size,state,target FROM jobs ORDER BY rowid DESC")?;
+    let rows=sql.query_map([],|r|{
+  let job:String=r.get(0)?;
+  Ok(json!({"id":job,"title":r.get::<_,String>(1)?,"size":r.get::<_,u64>(2)?,"state":r.get::<_,String>(3)?,"target":r.get::<_,String>(4)?,"progress":state.progress.get(&job)}))
+ })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Json(json!({"disk":q.disk(&state,"")?,"jobs":rows})))
+}
+#[derive(Deserialize)]
+struct Input {
+    source: String,
+}
+async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -> Api {
+    let user = s.admin(&h).await?;
+    let q = queue(&s)?;
+    let mut r = q
+        .connect(Command {
+            source: input.source,
+            job: String::new(),
+            hash: String::new(),
+            reserve: 0,
+        })
+        .await
+        .map_err(|_| TRANSFER)?;
+    let p: Plan = tokio::time::timeout(Duration::from_secs(65), recv(&mut r))
+        .await
+        .map_err(|_| TRANSFER)?
+        .map_err(|_| TRANSFER)?;
+    p.check().map_err(|_| INVALID)?;
+    let mut st = q.store.lock().await;
+    st.previews
+        .retain(|_, v| v.created.elapsed().as_secs() < 600 && v.owner != user.id);
+    if st.previews.len() >= 6 {
+        return Err(STALE);
+    }
+    let token = id();
+    let out = json!({"preview":token,"size":p.total(),"files":p.files,"disk":q.disk(&st,"")?});
+    st.previews.insert(
+        token,
+        Preview {
+            owner: user.id,
+            created: Instant::now(),
+            plan: p,
+        },
+    );
+    Ok(Json(out))
+}
+#[derive(Deserialize)]
+struct Confirmation {
+    preview: String,
+    title: String,
+    target: String,
+    authorized: bool,
+}
+async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>) -> Api {
+    let u = s.admin(&h).await?;
+    let q = queue(&s)?;
+    if !c.authorized || !matches!(c.target.as_str(), "Movies" | "Series") || !valid_name(&c.title) {
+        return Err(INVALID);
+    }
+    let mut st = q.store.lock().await;
+    let prev = st
+        .previews
+        .get(&c.preview)
+        .filter(|v| v.owner == u.id && v.created.elapsed().as_secs() < 600)
+        .ok_or(STALE)?;
+    let p = &prev.plan;
+    let job = id();
+    let run = id();
+    q.fit(&st, &job, p)?;
+    let raw = serde_json::to_string(p).map_err(|_| TRANSFER)?;
+    let count = st.db.execute(
+        "INSERT OR IGNORE INTO jobs VALUES(?1,?2,?3,?4,?5,?6,'queued',?7)",
+        params![job, p.hash, c.title, c.target, p.total(), raw, run],
+    )?;
+    if count == 0 {
+        return Err(STALE);
+    }
+    st.previews.remove(&c.preview);
+    tokio::spawn(execute(s.clone(), job.clone(), run, u));
+    Ok(Json(json!({"id":job})))
+}
+async fn control(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path((job, action)): Path<(String, String)>,
+) -> Api {
+    let u = s.admin(&h).await?;
+    let q = queue(&s)?;
+    key(&job)?;
+    let st = q.store.lock().await;
+    let count=match action.as_str(){
+  "pause"=>st.db.execute("UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'paused' ELSE 'stopping' END WHERE id=?1 AND state IN ('running','queued')",[&job])?,
+  "resume"=>{
+   let raw:String=st.db.query_row("SELECT plan FROM jobs WHERE id=?1 AND state IN ('paused','error','cancelled')",[&job],|r|r.get(0)).map_err(|_|STALE)?;
+   let p:Plan=serde_json::from_str(&raw).map_err(|_|TRANSFER)?;
+   q.fit(&st,&job,&p)?;
+   let run=id();
+   let n=st.db.execute("UPDATE jobs SET state='queued',run=?1 WHERE id=?2",params![run,job])?;
+   tokio::spawn(execute(s.clone(),job,run,u));n
+  }
+  "cancel"=>st.db.execute("UPDATE jobs SET state='cancelled' WHERE id=?1 AND state IN ('paused','error','queued')",[&job])?,
+  _=>return Err(INVALID)
+ };
+    if count != 1 {
+        return Err(STALE);
+    }
+    Ok(Json(json!(true)))
+}
+
+async fn run_one(q: &Queue, job: &str, run: &str) -> Result<()> {
+    let path = q.base.join(job);
+    let (plan, target, title) = {
+        let state = q.store.lock().await;
+        let (raw, target, title): (String, String, String) = state
+            .db
+            .query_row(
+                "SELECT plan,target,title FROM jobs WHERE id=?1 AND run=?2 AND state='queued'",
+                params![job, run],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| STALE)?;
+        let p: Plan = serde_json::from_str(&raw).map_err(|_| TRANSFER)?;
+        q.fit(&state, job, &p)?;
+        state
+            .db
+            .execute("UPDATE jobs SET state='running' WHERE id=?1", [job])?;
+        (p, target, title)
+    };
+    let mut r = q
+        .connect(Command {
+            source: plan.raw.clone(),
+            hash: plan.hash.clone(),
+            job: job.to_string(),
+            reserve: q.reserve,
+        })
+        .await
+        .map_err(|_| TRANSFER)?;
+    loop {
+        let p: Progress = tokio::time::timeout(Duration::from_secs(70), recv(&mut r))
+            .await
+            .map_err(|_| TRANSFER)?
+            .map_err(|_| TRANSFER)?;
+        let mut st = q.store.lock().await;
+        let status: String = st
+            .db
+            .query_row("SELECT state FROM jobs WHERE id=?1", [job], |r| r.get(0))?;
+        if status != "running" {
+            return Err(STALE);
+        }
+        if p.done {
+            inspect_tree(&path, &plan, true).map_err(|_| TRANSFER)?;
+            if !valid_name(&title) || !matches!(target.as_str(), "Movies" | "Series") {
+                return Err(INVALID);
+            }
+            let dest = q
+                .base
+                .parent()
+                .ok_or(TRANSFER)?
+                .join("library")
+                .join(target);
+            if dest.canonicalize().map_err(|_| TRANSFER)? != dest {
+                return Err(TRANSFER);
+            }
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            renameat_with(CWD, &path, CWD, dest.join(title), RenameFlags::NOREPLACE)
+                .map_err(|_| TRANSFER)?;
+            st.db.execute(
+                "UPDATE jobs SET state='imported',plan='' WHERE id=?1",
+                [job],
+            )?;
+            return Ok(());
+        }
+        st.progress.insert(job.to_owned(), p);
+    }
+}
+async fn execute(s: App, job: String, run: String, u: User) {
+    let q = s.jobs.as_ref().unwrap();
+    let Ok(_slot) = q.slot.acquire().await else {
+        return;
+    };
+    let result = run_one(q, &job, &run).await;
+    {
+        let mut st = q.store.lock().await;
+        st.progress.remove(&job);
+        if result.is_err() {
+            let _=st.db.execute("UPDATE jobs SET state=CASE state WHEN 'stopping' THEN 'paused' ELSE 'error' END WHERE id=?1 AND run=?2 AND state IN ('running','queued','stopping')",params![job,run]);
+        }
+    }
+    if result.is_ok() {
+        let _ = checked(s.request(&u, Method::POST, "/Library/Refresh")).await;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_paths_and_sizes() {
+        let mut p = Plan {
+            files: vec![("Movie/film.mkv".into(), 180u64 << 30)],
+            raw: String::new(),
+            hash: String::new(),
+        };
+        assert!(p.check().is_ok());
+        for name in [
+            "/film.mp4",
+            "../film.mp4",
+            "x/../../film.mp4",
+            "a\\x.mkv",
+            "x.exe",
+            "x.srt",
+            ".x.mp4",
+        ] {
+            p.files[0].0 = name.into();
+            assert!(p.check().is_err());
+        }
+    }
+    #[test]
+    fn import_requires_complete_regular_files() {
+        let root = env::temp_dir().join(id());
+        std::fs::create_dir(&root).unwrap();
+        let p = Plan {
+            files: vec![("file.mkv".into(), 3)],
+            raw: String::new(),
+            hash: String::new(),
+        };
+        let path = root.join("file.mkv");
+        assert!(inspect_tree(&root, &p, true).is_err());
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(inspect_tree(&root, &p, true).is_ok());
+        let link = root.join("hard");
+        std::fs::hard_link(&path, &link).unwrap();
+        assert!(inspect_tree(&root, &p, true).is_err());
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("other", &path).unwrap();
+        assert!(inspect_tree(&root, &p, true).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+}

@@ -1,0 +1,324 @@
+use super::*;
+use axum::extract::Query;
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Filter {
+    kind: String,
+    q: String,
+    parent: String,
+    start: u32,
+}
+
+fn card(v: &Value) -> Value {
+    json!({"id":v["Id"],"title":v["Name"],"original":v["OriginalTitle"],"year":v["ProductionYear"],"rating":v["CommunityRating"],
+ "type":v["Type"],"series":v["SeriesName"],"season":v["ParentIndexNumber"],"episode":v["IndexNumber"],
+ "poster":v["ImageTags"]["Primary"].is_string(),"backdrop":v["BackdropImageTags"][0].is_string(),
+ "overview":v["Overview"],"genres":v["Genres"],"duration":v["RunTimeTicks"].as_u64().unwrap_or(0)/10_000_000,
+ "position":v["UserData"]["PlaybackPositionTicks"].as_u64().unwrap_or(0)/10_000_000,"favorite":v["UserData"]["IsFavorite"]==true,
+ "played":v["UserData"]["Played"]==true})
+}
+pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) -> Api {
+    let u = s.user(&h).await?;
+    if f.q.len() > 240 {
+        return Err(INVALID);
+    }
+    let path = if f.kind == "resume" {
+        "/UserItems/Resume"
+    } else {
+        "/Items"
+    };
+    let mut q = s
+        .request(&u, Method::GET, path)
+        .query(&[("UserId", &u.id), ("StartIndex", &f.start.to_string())])
+        .query(&[
+            ("Fields", "Overview,Genres,OriginalTitle"),
+            ("Limit", "48"),
+            ("EnableUserData", "true"),
+        ]);
+    if !f.q.is_empty() {
+        q = q.query(&[("SearchTerm", f.q.as_str())])
+    }
+    if f.kind != "resume" {
+        let types = match f.kind.as_str() {
+            "movies" => "Movie",
+            "series" => "Series",
+            "episodes" => "Episode",
+            "favorites" => "Movie,Series,Episode",
+            "" | "home" => "Movie,Series",
+            _ => return Err(INVALID),
+        };
+        q = q.query(&[("Recursive", "true"), ("IncludeItemTypes", types)]);
+        if f.kind == "favorites" {
+            q = q.query(&[("IsFavorite", "true")])
+        }
+        if f.kind == "episodes" {
+            q = q.query(&[
+                ("ParentId", key(&f.parent)?),
+                ("SortBy", "ParentIndexNumber,IndexNumber"),
+                ("SortOrder", "Ascending"),
+            ])
+        } else {
+            q = q.query(&[("SortBy", "DateCreated"), ("SortOrder", "Descending")])
+        }
+    }
+    let data = read(q).await?;
+    let list: Vec<_> = data["Items"]
+        .as_array()
+        .ok_or(UPSTREAM)?
+        .iter()
+        .filter(|v| matches!(v["Type"].as_str(), Some("Episode" | "Series" | "Movie")))
+        .map(card)
+        .collect();
+    Ok(Json(json!({"items":list,"total":data["TotalRecordCount"]})))
+}
+async fn item(s: &Server, u: &User, i: &str) -> Result<Value> {
+    let v = read(
+        s.request(u, Method::GET, &format!("/Items/{}", key(i)?))
+            .query(&[("UserId", &u.id)]),
+    )
+    .await?;
+    if v["Id"] != i
+        || v["PlayAccess"] == "None"
+        || !matches!(v["Type"].as_str(), Some("Episode" | "Series" | "Movie"))
+    {
+        return Err(DENIED);
+    }
+    Ok(v)
+}
+pub async fn art(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path((i, kind)): Path<(String, String)>,
+) -> Result<Response> {
+    let u = s.user(&h).await?;
+    let width = match kind.as_str() {
+        "Primary" => "480",
+        "Backdrop" => "1920",
+        _ => return Err(INVALID),
+    };
+    item(&s, &u, &i).await?;
+    let res = checked(
+        s.request(&u, Method::GET, &format!("/Items/{i}/Images/{kind}"))
+            .query(&[("maxWidth", width), ("quality", "88")]),
+    )
+    .await?;
+    if !res.headers().get(header::CONTENT_TYPE).is_some_and(|v| {
+        matches!(
+            v.to_str().unwrap_or(""),
+            "image/webp" | "image/jpeg" | "image/png" | "image/avif"
+        )
+    }) {
+        return Err(UPSTREAM);
+    }
+    Ok(pipe(res))
+}
+pub async fn favorite(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path(i): Path<String>,
+    Json(body): Json<bool>,
+) -> Api {
+    let u = s.user(&h).await?;
+    item(&s, &u, &i).await?;
+    checked(s.request(
+        &u,
+        if body { Method::POST } else { Method::DELETE },
+        &format!("/UserFavoriteItems/{i}"),
+    ))
+    .await?;
+    Ok(Json(json!(body)))
+}
+fn direct(v: &Value) -> bool {
+    v["Protocol"] == "File"
+        && v["IsRemote"] != true
+        && v["IsInfiniteStream"] != true
+        && v["RequiresOpening"] != true
+        && v["SupportsDirectPlay"] != false
+        && !matches!(v["VideoType"].as_str(), Some("BluRay" | "Dvd" | "Iso"))
+        && v["Id"].as_str().is_some_and(|k| key(k).is_ok())
+}
+fn sources(v: &Value) -> impl Iterator<Item = &Value> {
+    v["MediaSources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| direct(m))
+}
+fn tracks(m: &Value) -> impl Iterator<Item = &Value> {
+    m["MediaStreams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            t["Type"] == "Subtitle"
+                && t["IsExternal"] == true
+                && matches!(
+                    t["Codec"].as_str(),
+                    Some("srt" | "subrip" | "vtt" | "webvtt")
+                )
+        })
+}
+pub async fn start(State(s): State<App>, h: HeaderMap, Path(i): Path<String>) -> Api {
+    let u = s.user(&h).await?;
+    let info = item(&s, &u, &i).await?;
+    if info["Type"] == "Series" {
+        return Err(INVALID);
+    }
+    let v=read(s.request(&u,Method::POST,&format!("/Items/{i}/PlaybackInfo")).json(&json!({"UserId":u.id,"EnableDirectPlay":true,"EnableDirectStream":false,"EnableTranscoding":false,"AutoOpenLiveStream":false}))).await?;
+    let list:Vec<_>=sources(&v).map(|m|{
+ let sub:Vec<_>=tracks(m).map(|t|json!({"index":t["Index"],"title":t["DisplayTitle"]})).collect();
+ let video=m["MediaStreams"].as_array().and_then(|a|a.iter().find(|t|t["Type"]=="Video"));
+ json!({"id":m["Id"],"container":m["Container"],"name":m["Name"],"size":m["Size"],"codec":video.map(|t|&t["Codec"]),"height":video.map(|t|&t["Height"]),"subs":sub})
+ }).collect();
+    if list.is_empty() {
+        return Err(Fault(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "没有可直放的本地版本，已禁止服务端转码",
+        ));
+    }
+    Ok(Json(
+        json!({"sid":v["PlaySessionId"].as_str().ok_or(UPSTREAM)?,"sources":list,"item":card(&info)}),
+    ))
+}
+fn pipe(r: reqwest::Response) -> Response {
+    let mut out = Response::builder().status(r.status());
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        if let Some(v) = r.headers().get(&name) {
+            out = out.header(name, v)
+        }
+    }
+    out.body(Body::from_stream(r.bytes_stream())).unwrap()
+}
+pub async fn stream(
+    State(s): State<App>,
+    method: Method,
+    h: HeaderMap,
+    Path((i, src)): Path<(String, String)>,
+) -> Result<Response> {
+    let u = s.user(&h).await?;
+    let info = item(&s, &u, &i).await?;
+    let source = sources(&info).find(|m| m["Id"] == src).ok_or(DENIED)?;
+    if source["VideoType"] != "VideoFile"
+        && source["VideoType"] != "File"
+        && !source["VideoType"].is_null()
+    {
+        return Err(DENIED);
+    }
+    let mut request = s
+        .request(&u, method, &format!("/Videos/{i}/stream"))
+        .query(&[("static", "true"), ("mediaSourceId", key(&src)?)]);
+    for k in [header::RANGE, header::IF_RANGE] {
+        if let Some(v) = h.get(&k) {
+            request = request.header(k, v)
+        }
+    }
+    let res = request.send().await?;
+    match res.status().as_u16() {
+        200 | 206 | 416 => Ok(pipe(res)),
+        401 => Err(LOGIN),
+        403 => Err(DENIED),
+        _ => Err(UPSTREAM),
+    }
+}
+pub async fn subtitle(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path((i, src, index)): Path<(String, String, u32)>,
+) -> Result<Response> {
+    let u = s.user(&h).await?;
+    let info = item(&s, &u, &i).await?;
+    let m = sources(&info).find(|m| m["Id"] == src).ok_or(DENIED)?;
+    let t = tracks(m).find(|t| t["Index"] == index).ok_or(DENIED)?;
+    let path = std::path::Path::new(t["Path"].as_str().ok_or(DENIED)?);
+    let root = s.media.join("library");
+    if !path.starts_with(&root)
+        || path.parent() != std::path::Path::new(m["Path"].as_str().ok_or(DENIED)?).parent()
+        || !matches!(
+            path.extension().and_then(|v| v.to_str()),
+            Some("srt" | "vtt")
+        )
+    {
+        return Err(DENIED);
+    }
+    let real = tokio::fs::canonicalize(path).await.map_err(|_| DENIED)?;
+    if real != path || tokio::fs::metadata(&real).await.map_err(|_| DENIED)?.len() > 4_000_000 {
+        return Err(DENIED);
+    }
+    Ok((
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        tokio::fs::read(real).await.map_err(|_| DENIED)?,
+    )
+        .into_response())
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    event: String,
+    sid: String,
+    source: String,
+    position: f64,
+    paused: bool,
+}
+pub async fn report(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path(i): Path<String>,
+    Json(e): Json<Event>,
+) -> Result<StatusCode> {
+    let u = s.user(&h).await?;
+    let path = match e.event.as_str() {
+        "start" => "/Sessions/Playing",
+        "progress" => "/Sessions/Playing/Progress",
+        "stop" => "/Sessions/Playing/Stopped",
+        _ => return Err(INVALID),
+    };
+    if e.sid.len() > 128 || e.sid.is_empty() || !(0.0..=1e9).contains(&e.position) {
+        return Err(INVALID);
+    }
+    let info = item(&s, &u, &i).await?;
+    if !sources(&info).any(|m| m["Id"] == e.source) {
+        return Err(DENIED);
+    }
+    checked(s.request(&u,Method::POST,path).json(&json!({"ItemId":key(&i)?,"MediaSourceId":key(&e.source)?,"PlaySessionId":e.sid,"PositionTicks":(e.position*10_000_000.) as u64,"PlayMethod":"DirectPlay","IsPaused":e.paused,"CanSeek":true}))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_files_only() {
+        let mut v = json!({"Id":id(),"Protocol":"File","VideoType":"VideoFile"});
+        assert!(direct(&v));
+        for (k, bad) in [
+            ("Protocol", json!("Http")),
+            ("VideoType", json!("Dvd")),
+            ("RequiresOpening", json!(true)),
+            ("SupportsDirectPlay", json!(false)),
+            ("Id", json!("../secret")),
+        ] {
+            let mut x = v.clone();
+            x[k] = bad;
+            assert!(!direct(&x));
+        }
+        v["IsRemote"] = json!(true);
+        assert!(!direct(&v));
+    }
+    #[test]
+    fn no_private_fields() {
+        let c = card(
+            &json!({"Path":"/private/file","UserData":{"PlaybackPositionTicks":145000000},"MediaSources":[{"Path":"secret"}]}),
+        );
+        assert_eq!(c["position"], 14);
+        assert!(!c.to_string().contains("secret"));
+        assert!(c.get("Path").is_none())
+    }
+}
