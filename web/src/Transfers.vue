@@ -155,8 +155,7 @@ function command(j: Row, cmd: string) {
 </script>
 <template>
   <section class="request">
-    <span class="overline">点片</span>
-    <h2>添加到家庭片库</h2>
+    <h2>点片</h2>
     <template v-if="disk">
       <p>可新增 {{ size(disk.available) }}　·　剩余 {{ size(disk.free) }} / {{ size(disk.total) }}</p>
       <progress :value="disk.used" :max="disk.total" aria-label="磁盘使用量"></progress>
@@ -342,8 +341,9 @@ function command(j: Row, cmd: string) {
   margin: 24px 0 12px;
 }
 .sources [aria-pressed='true'] {
-  background: #f9e2b1;
-  color: #211c15;
+  background: var(--selected);
+  box-shadow: var(--rim);
+  color: var(--ink);
 }
 .limits {
   margin-top: 24px;

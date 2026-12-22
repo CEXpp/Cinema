@@ -10,6 +10,8 @@ pub struct Filter {
     start: u32,
     sort: String,
     genre: String,
+    studio: String,
+    limit: Option<u32>,
     year: String,
     watched: String,
 }
@@ -41,6 +43,11 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
     if f.q.len() > 240 || f.genre.len() > 100 || f.genre.contains(['|', ',']) {
         return Err(INVALID);
     }
+    let limit = f.limit.unwrap_or(if f.kind == "next" { 12 } else { 48 });
+    if !(1..=48).contains(&limit) {
+        return Err(INVALID);
+    }
+    let limit = limit.to_string();
     let path = match f.kind.as_str() {
         "resume" => "/UserItems/Resume",
         "next" => "/Shows/NextUp",
@@ -54,7 +61,7 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
                 "Fields",
                 "Overview,Genres,OriginalTitle,People,DateCreated,MediaSources,Tags",
             ),
-            ("Limit", if f.kind == "next" { "12" } else { "48" }),
+            ("Limit", limit.as_str()),
             ("EnableUserData", "true"),
         ]);
     if !f.q.is_empty() {
@@ -73,6 +80,9 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
         q = q.query(&[("Recursive", "true"), ("IncludeItemTypes", types)]);
         if f.kind == "favorites" {
             q = q.query(&[("IsFavorite", "true")])
+        }
+        if !f.studio.is_empty() {
+            q = q.query(&[("StudioIds", key(&f.studio)?)]);
         }
         if !f.genre.is_empty() {
             q = q.query(&[("Genres", &f.genre)]);
@@ -388,6 +398,27 @@ pub async fn report(
         playing.insert(session, Instant::now());
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn studios(State(s): State<App>, h: HeaderMap) -> Api {
+    let u = s.user(&h).await?;
+    let data = read(s.request(&u, Method::GET, "/Studios").query(&[
+        ("UserId", u.id.as_str()),
+        ("IncludeItemTypes", "Movie,Series"),
+        ("Limit", "40"),
+    ]))
+    .await?;
+    let list: Vec<_> = data["Items"]
+        .as_array()
+        .ok_or(UPSTREAM)?
+        .iter()
+        .filter_map(|v| {
+            let id = key(v["Id"].as_str()?).ok()?;
+            let name = v["Name"].as_str()?.trim();
+            (!name.is_empty()).then(|| json!({"id":id,"name":name}))
+        })
+        .collect();
+    Ok(Json(json!(list)))
 }
 
 pub async fn genres(State(s): State<App>, h: HeaderMap) -> Api {
