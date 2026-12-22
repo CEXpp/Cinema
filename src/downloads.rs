@@ -7,6 +7,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
+mod catalog;
 mod engine;
 pub use engine::worker;
 
@@ -28,8 +29,56 @@ impl From<rusqlite::Error> for Fault {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct Limits {
+    down: u32,
+    up: u32,
+    peers: u16,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            down: 5120,
+            up: 512,
+            peers: 32,
+        }
+    }
+}
+impl Limits {
+    fn valid(self) -> bool {
+        (64..=262144).contains(&self.down)
+            && (16..=65536).contains(&self.up)
+            && (1..=128).contains(&self.peers)
+    }
+    fn load(db: &Connection) -> Result<Self> {
+        let limits: Self =
+            db.query_row("SELECT down,up,peers FROM limits WHERE id=1", [], |r| {
+                Ok(Self {
+                    down: r.get(0)?,
+                    up: r.get(1)?,
+                    peers: r.get(2)?,
+                })
+            })?;
+        if !limits.valid() {
+            return Err(INVALID);
+        }
+        Ok(limits)
+    }
+}
+async fn save_limits(State(s): State<App>, h: HeaderMap, Json(l): Json<Limits>) -> Api {
+    s.admin(&h).await?;
+    if !l.valid() {
+        return Err(INVALID);
+    }
+    queue(&s)?.store.lock().await.db.execute(
+        "UPDATE limits SET down=?1,up=?2,peers=?3 WHERE id=1",
+        params![l.down, l.up, l.peers],
+    )?;
+    Ok(Json(json!(l)))
+}
 #[derive(Serialize, Deserialize)]
 struct Command {
+    limits: Limits,
     source: String,
     job: String,
     hash: String,
@@ -165,7 +214,7 @@ pub struct Queue {
 }
 impl Queue {
     pub async fn release_movie(&self, title: &str) -> Result<()> {
-        self.store.lock().await.db.execute("UPDATE jobs SET hash=id,state='removed' WHERE target='Movies' AND title=?1 AND state='imported'",[title])?;
+        self.store.lock().await.db.execute("UPDATE jobs SET hash=id,state='removed' WHERE target='Movies' AND title=?1 AND state IN ('imported','archived')",[title])?;
         Ok(())
     }
     pub fn open(media: &FsPath) -> anyhow::Result<Option<Self>> {
@@ -184,7 +233,9 @@ impl Queue {
         db.execute_batch("BEGIN IMMEDIATE;
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, hash TEXT UNIQUE, title TEXT, target TEXT, size INTEGER, plan TEXT, state TEXT, run TEXT);
     UPDATE jobs SET state='paused' WHERE state IN ('running','queued','stopping');
-    PRAGMA user_version=1; COMMIT;")?;
+    CREATE TABLE IF NOT EXISTS limits(id INTEGER PRIMARY KEY CHECK(id=1),down INTEGER,up INTEGER,peers INTEGER);
+    INSERT OR IGNORE INTO limits VALUES(1,5120,512,32);
+    PRAGMA user_version=2; COMMIT;")?;
         Ok(Some(Self {
             socket,
             base,
@@ -240,20 +291,25 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/jobs", get(list).post(confirm))
         .route("/api/preview", post(preview))
+        .route("/api/limits", post(save_limits))
+        .route("/api/discard/{job}", post(discard))
+        .merge(catalog::routes())
         .route("/api/jobs/{job}/{action}", post(control))
 }
 async fn list(State(s): State<App>, h: HeaderMap) -> Api {
     s.admin(&h).await?;
     let q = queue(&s)?;
     let state = q.store.lock().await;
-    let mut sql = state
-        .db
-        .prepare("SELECT id,title,size,state,target FROM jobs ORDER BY rowid DESC")?;
+    let mut sql = state.db.prepare(
+        "SELECT id,title,size,state,target FROM jobs WHERE state!='archived' ORDER BY rowid DESC",
+    )?;
     let rows=sql.query_map([],|r|{
   let job:String=r.get(0)?;
   Ok(json!({"id":job,"title":r.get::<_,String>(1)?,"size":r.get::<_,u64>(2)?,"state":r.get::<_,String>(3)?,"target":r.get::<_,String>(4)?,"progress":state.progress.get(&job)}))
  })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Json(json!({"disk":q.disk(&state,"")?,"jobs":rows})))
+    Ok(Json(
+        json!({"disk":q.disk(&state,"")?,"jobs":rows,"limits":Limits::load(&state.db)?}),
+    ))
 }
 #[derive(Deserialize)]
 struct Input {
@@ -265,6 +321,7 @@ async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -
     let mut r = q
         .connect(Command {
             source: input.source,
+            limits: Limits::default(),
             job: String::new(),
             hash: String::new(),
             reserve: 0,
@@ -316,6 +373,16 @@ async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>
     let p = &prev.plan;
     let job = id();
     let run = id();
+    let dest = q
+        .base
+        .parent()
+        .ok_or(TRANSFER)?
+        .join("library")
+        .join(&c.target)
+        .join(&c.title);
+    if dest.try_exists().map_err(|_|TRANSFER)? || st.db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE title=?1 AND target=?2 AND state IN ('queued','running','stopping','paused','error','cancelled','imported'))",params![c.title,c.target],|r|r.get::<_,bool>(0))?{
+        return Err(Fault(StatusCode::CONFLICT,"已存在同名目录或任务，请更换名称"));
+    }
     q.fit(&st, &job, p)?;
     let raw = serde_json::to_string(p).map_err(|_| TRANSFER)?;
     let count = st.db.execute(
@@ -329,6 +396,63 @@ async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>
     tokio::spawn(execute(s.clone(), job.clone(), run, u));
     Ok(Json(json!({"id":job})))
 }
+
+#[derive(Deserialize)]
+struct DeleteFiles {
+    confirm: String,
+}
+async fn discard(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path(job): Path<String>,
+    Json(body): Json<DeleteFiles>,
+) -> Api {
+    s.admin(&h).await?;
+    let q = queue(&s)?;
+    let job = key(&job)?;
+    // Hold both gates until the worker has finished. A resume cannot race cleanup.
+    let _permit = q
+        .slot
+        .try_acquire()
+        .map_err(|_| Fault(StatusCode::CONFLICT, "请先暂停下载中的任务"))?;
+    let st = q.store.lock().await;
+    let raw: String = st
+        .db
+        .query_row(
+            "SELECT plan FROM jobs WHERE id=?1 AND title=?2 AND state='cancelled'",
+            params![job, body.confirm],
+            |r| r.get(0),
+        )
+        .map_err(|_| STALE)?;
+    let p: Plan = serde_json::from_str(&raw).map_err(|_| TRANSFER)?;
+    p.check().map_err(|_| TRANSFER)?;
+    let mut r = q
+        .connect(Command {
+            source: format!(
+                "discard:{}",
+                serde_json::to_string(&p.files).map_err(|_| TRANSFER)?
+            ),
+            job: job.to_owned(),
+            hash: String::new(),
+            reserve: 0,
+            limits: Limits::default(),
+        })
+        .await
+        .map_err(|_| TRANSFER)?;
+    let ok = tokio::time::timeout(Duration::from_secs(45), recv::<bool, _>(&mut r))
+        .await
+        .map_err(|_| TRANSFER)?
+        .map_err(|_| TRANSFER)?;
+    if !ok {
+        return Err(STALE);
+    }
+    st.db.execute(
+        "UPDATE jobs SET state='discarded',hash=id,plan='' WHERE id=?1",
+        [job],
+    )?;
+    Ok(Json(json!(true)))
+}
+
 async fn control(
     State(s): State<App>,
     h: HeaderMap,
@@ -339,6 +463,7 @@ async fn control(
     key(&job)?;
     let st = q.store.lock().await;
     let count=match action.as_str(){
+  "forget"=>st.db.execute("UPDATE jobs SET state='archived' WHERE id=?1 AND state IN ('removed','imported','discarded')",[&job])?,
   "pause"=>st.db.execute("UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'paused' ELSE 'stopping' END WHERE id=?1 AND state IN ('running','queued')",[&job])?,
   "resume"=>{
    let raw:String=st.db.query_row("SELECT plan FROM jobs WHERE id=?1 AND state IN ('paused','error','cancelled')",[&job],|r|r.get(0)).map_err(|_|STALE)?;
@@ -359,7 +484,7 @@ async fn control(
 
 async fn run_one(q: &Queue, job: &str, run: &str) -> Result<()> {
     let path = q.base.join(job);
-    let (plan, target, title) = {
+    let (plan, target, title, limits) = {
         let state = q.store.lock().await;
         let (raw, target, title): (String, String, String) = state
             .db
@@ -374,11 +499,12 @@ async fn run_one(q: &Queue, job: &str, run: &str) -> Result<()> {
         state
             .db
             .execute("UPDATE jobs SET state='running' WHERE id=?1", [job])?;
-        (p, target, title)
+        (p, target, title, Limits::load(&state.db)?)
     };
     let mut r = q
         .connect(Command {
             source: plan.raw.clone(),
+            limits,
             hash: plan.hash.clone(),
             job: job.to_string(),
             reserve: q.reserve,

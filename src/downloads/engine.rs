@@ -121,6 +121,40 @@ async fn work(
         .await?;
     }
 }
+
+fn discard(path: &std::path::Path, manifest: &str) -> Result<()> {
+    let p = Plan {
+        hash: String::new(),
+        raw: String::new(),
+        files: serde_json::from_str(manifest)?,
+    };
+    p.check()?;
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    ensure!(path.canonicalize()? == path);
+    inspect_tree(path, &p, false)?;
+    let mut dirs = std::collections::BTreeSet::new();
+    for (name, _) in &p.files {
+        let file = path.join(name);
+        for parent in file.ancestors().skip(1).take_while(|x| *x != path) {
+            dirs.insert(parent.to_owned());
+        }
+        if file.try_exists()? {
+            let meta = file.symlink_metadata()?;
+            ensure!(meta.is_file() && meta.nlink() == 1);
+            std::fs::remove_file(file)?;
+        }
+    }
+    for dir in dirs.iter().rev() {
+        if dir.try_exists()? {
+            std::fs::remove_dir(dir)?
+        }
+    }
+    std::fs::remove_dir(path)?;
+    Ok(())
+}
+
 async fn serve_one(
     mut conn: UnixStream,
     base: PathBuf,
@@ -134,10 +168,20 @@ async fn serve_one(
         locks[usize::from(preview)].acquire(),
     )
     .await??;
+    if let Some(manifest) = cmd.source.strip_prefix("discard:") {
+        ensure!(!preview && key(&cmd.job).is_ok());
+        discard(&base.join(&cmd.job), manifest)?;
+        return send(&mut conn, &true).await;
+    }
+    let limits = cmd.limits;
+    ensure!(limits.valid());
+    if cmd.source.starts_with("archive:") || cmd.source.starts_with("ia-") {
+        return catalog::serve(&mut conn, cmd, &base, u64::from(limits.down) * 1024).await;
+    }
     let mut options = SessionOptions {
         disable_trackers: true,
         disable_local_service_discovery: true,
-        peer_limit: Some(32),
+        peer_limit: Some(limits.peers.into()),
         ..Default::default()
     };
     if preview && !cmd.source.starts_with("magnet:") {
@@ -146,10 +190,10 @@ async fn serve_one(
     let session = Session::new_with_opts(base.clone(), options).await?;
     session
         .ratelimits
-        .set_download_bps(NonZeroU32::new(5 * 1024 * 1024));
+        .set_download_bps(NonZeroU32::new(limits.down * 1024));
     session
         .ratelimits
-        .set_upload_bps(NonZeroU32::new(512 * 1024));
+        .set_upload_bps(NonZeroU32::new(limits.up * 1024));
     let result = work(&mut conn, &session, cmd, &base).await;
     session.stop().await;
     result?;
@@ -188,6 +232,26 @@ pub async fn worker() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discard_refuses_unlisted_and_linked_entries() {
+        let root = env::temp_dir().canonicalize().unwrap().join(id());
+        let folder = root.join("a");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("demo.mp4");
+        let other = root.join("other");
+        std::fs::write(&file, b"temp").unwrap();
+        std::fs::write(&other, b"keep").unwrap();
+        let manifest = r#"[["a/demo.mp4",8]]"#;
+        assert!(discard(&root, manifest).is_err());
+        assert!(file.exists());
+        std::fs::remove_file(&other).unwrap();
+        let link = root.with_extension("link");
+        std::fs::hard_link(&file, &link).unwrap();
+        assert!(discard(&root, manifest).is_err());
+        std::fs::remove_file(link).unwrap();
+        discard(&root, manifest).unwrap();
+        assert!(!root.exists());
+    }
     #[test]
     fn reject_other_inputs() {
         for bad in [

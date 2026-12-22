@@ -1,6 +1,25 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
 import { api, errorText, size, clock } from './api';
+import Catalog from './Catalog.vue';
+type Limits = { down: number; up: number; peers: number };
+const limits = ref<Limits>();
+const saved = ref(false),
+  mode = ref<'catalog' | 'bt'>('catalog');
+async function applyLimits() {
+  if (!limits.value) return;
+  limits.value = await api<Limits>('limits', limits.value);
+  saved.value = true;
+}
+function select(source: string, name: string) {
+  action(async () => {
+    reset();
+    const plan = await api<Plan>('preview', { source });
+    disk.value = plan.disk;
+    preview.value = plan;
+    title.value = name.replace(/[\\/:]/g, '-').slice(0, 80);
+  });
+}
 type Disk = {
   free: number;
   total: number;
@@ -24,6 +43,7 @@ const labels: Record<string, string> = {
   stopping: '正在暂停',
   paused: '已暂停',
   error: '未完成，请检查空间、文件名和网络后重试',
+  discarded: '已删除未完成文件',
   cancelled: '已取消，保留已有文件',
   removed: '影片已永久删除，可重新点片',
   imported: '已入库，等待媒体库扫描',
@@ -49,9 +69,10 @@ async function refresh() {
   if (loading) return;
   loading = true;
   try {
-    const data = await api<{ disk: Disk; jobs: Row[] }>('jobs');
+    const data = await api<{ disk: Disk; jobs: Row[]; limits: Limits }>('jobs');
     disk.value = data.disk;
     jobs.value = data.jobs;
+    limits.value ??= data.limits;
   } catch (e) {
     error.value = errorText(e);
   } finally {
@@ -111,6 +132,16 @@ async function confirm() {
   source.value = '';
   if (file.value) file.value.value = '';
 }
+function clearFiles(j: Row) {
+  const confirm = window.prompt(
+    '将永久删除未完成的文件，且无法继续下载。请输入任务名称确认。\n' + j.title,
+  );
+  if (confirm === null) return;
+  action(async () => {
+    if (confirm !== j.title) throw Error('名称不一致，未删除');
+    await api('discard/' + j.id, { confirm });
+  });
+}
 function command(j: Row, cmd: string) {
   action(async () => {
     await api('jobs/' + j.id + '/' + cmd, {});
@@ -129,7 +160,30 @@ function command(j: Row, cmd: string) {
         {{ size(disk.reserve) }}
       </p>
     </template>
-    <form @submit.prevent="action(inspect)">
+    <div class="sources" v-if="!preview">
+      <button
+        :aria-pressed="mode === 'catalog'"
+        :disabled="busy"
+        @click="
+          mode = 'catalog';
+          reset();
+        "
+      >
+        公开片源
+      </button>
+      <button
+        :aria-pressed="mode === 'bt'"
+        :disabled="busy"
+        @click="
+          mode = 'bt';
+          reset();
+        "
+      >
+        磁力 / 种子
+      </button>
+    </div>
+    <Catalog v-if="mode === 'catalog'" v-show="!preview" :locked="busy" @select="select" />
+    <form v-else v-show="!preview" @submit.prevent="action(inspect)">
       <label
         >磁力链接<input
           v-model.trim="source"
@@ -181,6 +235,32 @@ function command(j: Row, cmd: string) {
       <button type="button" @click="reset" :disabled="busy">放弃预览</button>
     </form>
     <p v-if="error" role="alert">{{ error }}</p>
+    <details v-if="limits" class="limits">
+      <summary>下载与上传限速</summary>
+      <form @submit.prevent="action(applyLimits)" @input="saved = false">
+        <label
+          >下载上限 · KiB/s<input
+            type="number"
+            min="64"
+            max="262144"
+            v-model.number="limits.down"
+            required
+        /></label>
+        <label
+          >BT 上传上限 · KiB/s<input
+            type="number"
+            min="16"
+            max="65536"
+            v-model.number="limits.up"
+            required
+        /></label>
+        <label
+          >BT 连接数<input type="number" min="1" max="128" v-model.number="limits.peers" required
+        /></label>
+        <p>从下次开始或继续任务时生效。</p>
+        <button :disabled="busy">{{ saved ? '已保存' : '保存限速' }}</button>
+      </form>
+    </details>
     <h2>下载记录</h2>
     <p v-if="!jobs.length">还没有任务。</p>
     <div class="queue-row" v-for="j in jobs" :key="j.id">
@@ -218,10 +298,35 @@ function command(j: Row, cmd: string) {
       >
         取消并保留文件
       </button>
+      <button v-if="j.state === 'cancelled'" :disabled="busy" @click="clearFiles(j)">
+        删除未完成文件
+      </button>
+      <button
+        v-if="['imported', 'removed', 'discarded'].includes(j.state)"
+        :disabled="busy"
+        @click="command(j, 'forget')"
+      >
+        仅移除记录
+      </button>
     </div>
   </section>
 </template>
 <style scoped>
+.sources {
+  display: flex;
+  gap: 10px;
+  margin: 24px 0 12px;
+}
+.sources [aria-pressed='true'] {
+  background: #f9e2b1;
+  color: #211c15;
+}
+.limits {
+  margin-top: 24px;
+}
+.limits summary {
+  padding: 12px 0;
+}
 .request .agree {
   display: flex;
   gap: 10px;

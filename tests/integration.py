@@ -169,8 +169,14 @@ def test(origin, worker):
         assert plan["size"] == 12 and "raw" not in plan
         confirm = {"preview": plan["preview"], "title": "Test", "target": "Movies", "authorized": False}
         call("/api/jobs", confirm, 400)
-        call("/api/jobs", {**confirm, "authorized": True}, 409)
-        assert json.loads(call("/api/jobs")[0])["jobs"] == []
+        call("/api/jobs", {**confirm, "title":"Large", "authorized": True}, 409)
+        current = json.loads(call("/api/jobs")[0])
+        assert current["jobs"] == [] and current["limits"]["down"] == 5120
+        call("/api/limits", {"down": 0, "up": 20, "peers": 8}, 400)
+        call("/api/limits", {"down": 768, "up": 128, "peers": 12})
+        assert json.loads(call("/api/jobs")[0])["limits"]["down"] == 768
+        call("/api/catalog", {"identifier": "../other"}, 400)
+        call("/api/discard/"+"a"*32, {"confirm":"missing"}, 409)
         assert not any((root / "incoming").iterdir())
         movie = root / "library/Movies/Test/test.mp4"
         playing = True
@@ -194,6 +200,8 @@ def test(origin, worker):
         assert json.loads(call("/api/trash")[0]) == [] and not movie.exists()
     else:
         call("/api/jobs", expected=403)
+        call("/api/catalog", {"query":"demo"}, 403)
+        call("/api/limits", {"down": 768, "up": 128, "peers": 12}, 403)
     call("/api/session", expected=204, method="DELETE")
     call(stream, expected=401)
     print("Cinema integration checks passed", flush=True)
