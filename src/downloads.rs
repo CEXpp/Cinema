@@ -9,6 +9,7 @@ use tokio::{
 };
 mod catalog;
 mod engine;
+mod library;
 pub use engine::worker;
 
 const TRANSFER: Fault = Fault(
@@ -211,8 +212,12 @@ pub struct Queue {
     reserve: u64,
     store: Mutex<Store>,
     slot: tokio::sync::Semaphore,
+    cursor: Mutex<library::Cursor>,
 }
 impl Queue {
+    pub async fn busy(&self) -> Result<bool> {
+        Ok(self.store.lock().await.db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running','stopping','importing'))",[],|r|r.get(0))?)
+    }
     pub async fn release_movie(&self, title: &str) -> Result<()> {
         self.store.lock().await.db.execute("UPDATE jobs SET hash=id,state='removed' WHERE target='Movies' AND title=?1 AND state IN ('imported','archived')",[title])?;
         Ok(())
@@ -237,7 +242,9 @@ impl Queue {
     INSERT OR IGNORE INTO limits VALUES(1,5120,512,32);
     CREATE TABLE IF NOT EXISTS requesters(uid TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS job_owners(job TEXT PRIMARY KEY,uid TEXT NOT NULL);
-    PRAGMA user_version=3; COMMIT;")?;
+    CREATE TABLE IF NOT EXISTS imports(job TEXT PRIMARY KEY,file TEXT NOT NULL,dev INTEGER NOT NULL,ino INTEGER NOT NULL,item TEXT);
+    PRAGMA user_version=4; COMMIT;")?;
+        library::recover(&db, &base)?;
         Ok(Some(Self {
             socket,
             base,
@@ -248,6 +255,7 @@ impl Queue {
                 progress: HashMap::new(),
             }),
             slot: tokio::sync::Semaphore::new(1),
+            cursor: Mutex::default(),
         }))
     }
     async fn connect(&self, c: Command) -> anyhow::Result<BufReader<UnixStream>> {
@@ -376,17 +384,48 @@ pub fn routes() -> Router<App> {
 async fn list(State(s): State<App>, h: HeaderMap) -> Api {
     let (u, admin) = requester(&s, &h).await?;
     let q = queue(&s)?;
-    let state = q.store.lock().await;
-    let mut sql = state.db.prepare(
-        "SELECT id,title,size,state,target FROM jobs WHERE state!='archived' AND (?1 OR id IN (SELECT job FROM job_owners WHERE uid=?2)) ORDER BY rowid DESC",
-    )?;
-    let rows=sql.query_map(params![admin,u.id],|r|{
-  let job:String=r.get(0)?;
-  Ok(json!({"id":job,"title":r.get::<_,String>(1)?,"size":r.get::<_,u64>(2)?,"state":r.get::<_,String>(3)?,"target":r.get::<_,String>(4)?,"progress":state.progress.get(&job)}))
- })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Json(
-        json!({"disk":q.disk(&state,"")?,"jobs":rows,"limits":Limits::load(&state.db)?}),
-    ))
+    let mut pending = HashMap::new();
+    let response = {
+        let state = q.store.lock().await;
+        let mut sql=state.db.prepare("SELECT j.id,j.title,j.size,j.state,j.target,i.file,i.item,i.dev,i.ino FROM jobs j LEFT JOIN imports i ON j.id=i.job WHERE j.state!='archived' AND (?1 OR j.id IN (SELECT job FROM job_owners WHERE uid=?2)) ORDER BY j.rowid DESC")?;
+        let mut records = sql.query(params![admin, u.id])?;
+        let mut rows = Vec::new();
+        while let Some(row) = records.next()? {
+            let job: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let mut status: String = row.get(3)?;
+            let target: String = row.get(4)?;
+            let mut media_id = None;
+            if status == "imported"
+                && let Some(file) = row.get::<_, Option<String>>(5)?
+                && valid_name(&title)
+                && matches!(target.as_str(), "Movies" | "Series")
+                && file.split('/').all(valid_name)
+            {
+                let folder = s.media.join("library").join(&target).join(&title);
+                let path = folder.join(file);
+                if library::same_folder(&folder, row.get(7)?, row.get(8)?)
+                    && path.is_file()
+                    && path.canonicalize().ok().as_ref() == Some(&path)
+                {
+                    media_id = row.get::<_, Option<String>>(6)?;
+                    if media_id.is_none() {
+                        pending.insert(path, job.clone());
+                    }
+                } else {
+                    status = "unavailable".to_string();
+                }
+            }
+            rows.push(json!({"id":job,"title":title,"size":row.get::<_,u64>(2)?,"state":status,"target":target,"item":media_id,"progress":state.progress.get(&job)}));
+        }
+        json!({"disk":q.disk(&state,"")?,"jobs":rows,"limits":Limits::load(&state.db)?})
+    };
+    if !pending.is_empty() {
+        tokio::spawn(async move {
+            let _ = library::poll(&s, u, pending).await;
+        });
+    }
+    Ok(Json(response))
 }
 #[derive(Deserialize)]
 struct Input {
@@ -457,7 +496,7 @@ async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>
         .join("library")
         .join(&c.target)
         .join(&c.title);
-    if dest.try_exists().map_err(|_|TRANSFER)? || st.db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE title=?1 AND target=?2 AND state IN ('queued','running','stopping','paused','error','cancelled','imported'))",params![c.title,c.target],|r|r.get::<_,bool>(0))?{
+    if dest.try_exists().map_err(|_|TRANSFER)? || st.db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE title=?1 AND target=?2 AND (state IN ('queued','running','stopping','paused','error','cancelled','imported','importing') OR (state='archived' AND hash!=id)))",params![c.title,c.target],|r|r.get::<_,bool>(0))?{
         return Err(Fault(StatusCode::CONFLICT,"已存在同名目录或任务，请更换名称"));
     }
     q.fit(&st, &job, p)?;
@@ -577,7 +616,6 @@ async fn control(
 }
 
 async fn run_one(q: &Queue, job: &str, run: &str) -> Result<()> {
-    let path = q.base.join(job);
     let (plan, target, title, limits) = {
         let state = q.store.lock().await;
         let (raw, target, title): (String, String, String) = state
@@ -618,26 +656,8 @@ async fn run_one(q: &Queue, job: &str, run: &str) -> Result<()> {
             return Err(STALE);
         }
         if p.done {
-            inspect_tree(&path, &plan, true).map_err(|_| TRANSFER)?;
-            if !valid_name(&title) || !matches!(target.as_str(), "Movies" | "Series") {
-                return Err(INVALID);
-            }
-            let dest = q
-                .base
-                .parent()
-                .ok_or(TRANSFER)?
-                .join("library")
-                .join(target);
-            if dest.canonicalize().map_err(|_| TRANSFER)? != dest {
-                return Err(TRANSFER);
-            }
-            use rustix::fs::{CWD, RenameFlags, renameat_with};
-            renameat_with(CWD, &path, CWD, dest.join(title), RenameFlags::NOREPLACE)
+            library::publish(&mut st.db, &q.base, job, &plan, &target, &title)
                 .map_err(|_| TRANSFER)?;
-            st.db.execute(
-                "UPDATE jobs SET state='imported',plan='' WHERE id=?1",
-                [job],
-            )?;
             return Ok(());
         }
         st.progress.insert(job.to_owned(), p);
@@ -657,6 +677,8 @@ async fn execute(s: App, job: String, run: String, u: User) {
         }
     }
     if result.is_ok() {
+        *q.cursor.lock().await = library::Cursor::default();
+        drop(_slot);
         let _ = checked(s.request(&u, Method::POST, "/Library/Refresh")).await;
     }
 }

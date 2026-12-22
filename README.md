@@ -4,12 +4,12 @@
 
 ## 功能
 
-- 自研的 Vue 3 首页、海报墙、最近入库、继续观看、电影、剧集、选集、收藏、历史、类型与年份筛选和片库搜索。
-- 自研播放器支持原画直放、拖动、快进快退、倍速、全屏、画中画、版本选择、外挂 SRT / VTT 和本机字幕。可用音轨取决于浏览器暴露的能力。
+- 自研的 Vue 3 首页、海报墙、最近入库、继续观看、接着追剧、电影、剧集、选集、收藏、历史、类型与年份筛选和片库搜索。
+- 自研播放器支持原画直放、拖动、快进快退、倍速、全屏、画中画、版本选择、外挂 SRT / VTT / ASS / SSA 和本机字幕。支持常见中文编码、字号和正负 60 秒的时间校准。本机文件在浏览器内处理，ASS 和 SSA 只显示文本，忽略特效和绘图。可用音轨取决于浏览器暴露的能力。
 - Rust 服务内嵌网页，代理 Jellyfin 用户认证、媒体查询、HTTP Range 和播放进度。浏览器只持有 HttpOnly 会话 Cookie。重启服务或 12 小时后需要重新登录。
-- 管理员可按片名检索 Internet Archive 公开授权条目、挑选具体版本，也可手动预览公开 BT v1 种子或磁力链接，检查文件和剩余空间，再确认下载。支持单任务排队、暂停、恢复、取消并保留文件、单独清理未完成文件、移除记录、同盘入库和请求刷新媒体库。
+- 管理员可按片名检索 Internet Archive 公开授权条目、挑选具体版本，也可手动预览公开 BT v1 种子或磁力链接，检查文件和剩余空间，再确认下载。支持单任务排队、暂停、恢复、取消并保留文件、单独清理未完成文件、移除记录、同盘入库和请求刷新媒体库。新任务入库后，点片页按文件路径与当前用户可见的 Jellyfin 条目匹配，识别成功后可以直接播放。
 - 账号设置可修改密码。管理员可创建家庭及电视账号、为家人授权点片、停用与恢复访问、刷新片库、恢复或永久删除回收站中的影片。
-- Docker Compose 提供网页入口、Jellyfin、独立的下载进程和可选的原生客户端入口。main 通过测试后发布受校验的镜像，服务器自动拉取并检查。
+- Docker Compose 提供网页入口、Jellyfin、独立的下载进程和可选的原生客户端入口。main 通过测试后发布受校验的镜像，服务器自动拉取并检查。可启用播放和下载期间暂缓升级的保护。
 
 网页只请求原始媒体文件，解码由设备负责。没有内置浏览器本地转码器。设备不支持某种封装、视频、音频或字幕时，请改用兼容客户端或已有的其他版本。原生客户端入口启用前，须在 Jellyfin 禁用每个用户的视频转码、音频转码和重封装。
 
@@ -39,10 +39,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 python3 tests/integration.py --binary target/debug/cinema
+python3 -B tests/queue_flow.py target/debug/cinema
+python3 -B tests/update.py
+node --experimental-strip-types tests/subtitles.mjs
 cargo run --locked -- serve
 ```
 
-集成测试在回环地址模拟 Jellyfin，验证登录、跨站请求保护、播放授权、分段请求、字幕、进度、点片预览和空间不足时的拒绝行为。测试不连接真实片库或外部下载节点。
+集成测试在回环地址模拟 Jellyfin，验证登录、跨站请求保护、播放授权、分段请求、字幕、进度、点片预览和空间不足时的拒绝行为。队列测试用临时目录和本地 Unix 套接字验证暂停、恢复、重启、清理、入库、索引匹配与更新保护。测试不连接真实片库或外部下载节点。
 
 | 目录 | 作用 |
 | --- | --- |
@@ -50,6 +53,7 @@ cargo run --locked -- serve
 | `src/main.rs` | 会话、路由、请求保护和内嵌资源 |
 | `src/media.rs` | Jellyfin 查询、原画代理与播放事件 |
 | `src/downloads.rs` | SQLite 队列、磁盘预占、入库 |
+| `src/downloads/library.rs` | 原子入库、崩溃恢复与片库匹配 |
 | `src/downloads/engine.rs` | 通过 Unix 套接字通信的 librqbit 进程 |
 | `src/downloads/catalog.rs` | 公开授权索引、HTTP 分段续传和文件校验 |
 | `deploy` | Compose、TLS 入口和受限发布命令 |

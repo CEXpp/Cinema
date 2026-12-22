@@ -11,3 +11,11 @@ web/*
 !web/tsconfig.json
 !web/src/
 !web/src/**
+**/.ssh
+**/*.key
+**/*.pem
+**/*.clixml
+**/*.ppk
+**/.env*
+**/id_rsa
+**/id_ed25519

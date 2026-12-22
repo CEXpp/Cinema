@@ -753,9 +753,13 @@ dialog::backdrop {
 }
 .settings select,
 .settings input {
-  width: 66% !important;
+  width: 62% !important;
+  min-width:0;
   font-size: 14px;
 }
+.sub-sync {font-size:14px;margin-top:14px;}
+.sub-sync > div {display:flex;gap:5px;margin-top:6px}
+.sub-sync button {background:#ffffff12;flex:auto;padding:0 4px;font-size:13px}
 .video-error {
   position: absolute;
   top: 19%;

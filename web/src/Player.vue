@@ -12,6 +12,7 @@ import {
   RotateCcw,
   RotateCw,
 } from 'lucide-vue-next';
+import { decodeText, toVtt } from './subtitles';
 import { api, clock, size, title, type Playback } from './api';
 const props = defineProps<{ playback: Playback }>();
 const close = defineEmits<{ exit: [] }>();
@@ -186,38 +187,51 @@ function setLines() {
   }
 }
 watch(visible, setLines);
+const delay = ref(0);
+let captionText = '';
 function failedSub() {
-  msg.value = '字幕读取失败，可尝试选择电脑里的 SRT / VTT 文件';
+  msg.value = '无法读取字幕，请尝试 SRT、VTT、ASS 或 SSA 文本文件';
+}
+function renderSub() {
+  if (!captionText) return;
+  try {
+    const text = toVtt(captionText, delay.value);
+    if (track.value) URL.revokeObjectURL(track.value);
+    track.value = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
+    msg.value = '';
+  } catch {
+    failedSub();
+  }
 }
 async function setSub(file?: File) {
   const ver = ++generation;
   if (track.value) URL.revokeObjectURL(track.value);
   track.value = '';
+  captionText = '';
+  delay.value = 0;
   msg.value = '';
   if (!file && subtitle.value === '') return;
   try {
-    let text = '';
+    let bytes: ArrayBuffer;
     if (file) {
-      if (file.size > 4_000_000) throw Error();
-      text = await file.text();
+      if (file.size > 4000000) throw Error();
+      bytes = await file.arrayBuffer();
     } else {
-      const r = await fetch('/api/sub/' + item.id + '/' + source.value.id + '/' + subtitle.value);
-      if (!r.ok) throw Error();
-      text = await r.text();
+      const res = await fetch('/api/sub/' + item.id + '/' + source.value.id + '/' + subtitle.value);
+      if (!res.ok) throw Error();
+      bytes = await res.arrayBuffer();
     }
     if (ver !== generation) return;
-    text = text.replace(/^\uFEFF/, '').replace(/\r/g, '');
-    if (!text.startsWith('WEBVTT'))
-      text = 'WEBVTT\n\n' + text.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
-    if (!text.includes('-->')) throw Error();
-    track.value = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
+    captionText = decodeText(bytes);
+    renderSub();
   } catch {
-    failedSub();
+    if (ver === generation) failedSub();
   }
 }
 function chooseFile(e: Event) {
   const file = (e.target as HTMLInputElement).files?.[0];
   if (file) {
+    (e.target as HTMLInputElement).value = '';
     subtitle.value = 'local';
     setSub(file);
   }
@@ -389,7 +403,34 @@ onBeforeUnmount(() => {
             </option>
           </select></label
         >
-        <label>本机字幕<input type="file" accept=".srt,.vtt" @change="chooseFile" /></label>
+        <label>本机字幕<input type="file" accept=".srt,.vtt,.ass,.ssa" @change="chooseFile" /></label>
+        <div v-if="subtitle" class="sub-sync">
+          <span>字幕时间 {{ delay > 0 ? '+' : '' }}{{ delay.toFixed(1) }} 秒</span>
+          <div>
+            <button
+              @click="
+                delay = Math.max(-60, delay - 0.5);
+                renderSub();
+              "
+            >
+              提前 0.5 秒</button
+            ><button
+              @click="
+                delay = 0;
+                renderSub();
+              "
+            >
+              复位</button
+            ><button
+              @click="
+                delay = Math.min(60, delay + 0.5);
+                renderSub();
+              "
+            >
+              延后 0.5 秒
+            </button>
+          </div>
+        </div>
         <label
           >字幕大小 {{ subsize }}%<input
             aria-label="字幕大小"

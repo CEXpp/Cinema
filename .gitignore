@@ -29,3 +29,19 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+# Local identities and credential stores
+.ssh/
+id_rsa
+id_ecdsa
+id_dsa
+id_ed25519
+*.ppk
+*.clixml
+*.der
+*.p12
+*.kdbx
+*.keystore
+*.jks
+.netrc
+.npmrc
+credentials

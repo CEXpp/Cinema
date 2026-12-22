@@ -46,6 +46,23 @@ def validate(run, repo, rev):
             and run["conclusion"] == "success", "Run is not an eligible successful main build")
 
 
+def busy():
+    if not (ROOT / ".check-activity").is_file():
+        return False
+    services = [(ROOT, "cinema")]
+    vault = ROOT.parent / "cinema-vault"
+    if (vault / ".managed").is_file():
+        services.append((vault, "vault"))
+    for folder, service in services:
+        check = subprocess.run(["docker", "compose", "exec", "-T", service, "cinema", "idle"],
+                               cwd=folder, timeout=15, stdin=subprocess.DEVNULL, check=False)
+        if check.returncode == 75:
+            print("Active playback or download. Deferring until the next check.")
+            return True
+        require(check.returncode == 0, "Cannot verify activity. Keeping current version.")
+    return False
+
+
 def deploy(repo):
     require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo), "Invalid repo")
     current = ROOT / ".deployed"
@@ -76,6 +93,8 @@ def deploy(repo):
             "Release checksum metadata mismatch")
     reserve = int(os.environ.get("CINEMA_RESERVE_GIB", "10"))
     require(shutil.disk_usage(ROOT).free > (reserve + 1) * 1024**3, "Insufficient system space")
+    if busy():
+        return
     with tempfile.TemporaryFile(dir=ROOT) as image:
         h = hashlib.sha256()
         with fetch(url) as response:
@@ -84,7 +103,7 @@ def deploy(repo):
                 image.write(block)
                 require(image.tell() <= asset["size"], "Overlong artifact")
         require(image.tell() == asset["size"] and h.hexdigest() == expected, "Bad artifact")
-        if api(repo, "commits/main")["sha"] != rev:
+        if api(repo, "commits/main")["sha"] != rev or busy():
             return
         image.seek(0)
         subprocess.run(["/usr/local/sbin/cinema-release"], check=True, stdin=image,

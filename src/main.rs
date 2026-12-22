@@ -51,6 +51,7 @@ struct Server {
     base: String,
     origin: String,
     sessions: Mutex<HashMap<String, User>>,
+    playing: Mutex<HashMap<(String, String), Instant>>,
     attempts: Mutex<Vec<Instant>>,
     media: PathBuf,
     private: bool,
@@ -290,6 +291,27 @@ async fn guard(State(s): State<App>, req: Request, next: Next) -> Response {
     }
     resp
 }
+// Used only by the host updater via docker exec. No account or title is returned.
+async fn idle(
+    State(s): State<App>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+) -> Result<StatusCode> {
+    if !peer.ip().is_loopback() {
+        return Ok(StatusCode::NOT_FOUND);
+    }
+    let mut sessions = s.playing.lock().await;
+    sessions.retain(|_, last| last.elapsed() < Duration::from_secs(120));
+    if !sessions.is_empty() {
+        return Ok(StatusCode::CONFLICT);
+    }
+    drop(sessions);
+    if let Some(q) = &s.jobs
+        && q.busy().await?
+    {
+        return Ok(StatusCode::CONFLICT);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
 fn router(state: App) -> Router {
     let private = state.private;
     let core = Router::new()
@@ -297,6 +319,7 @@ fn router(state: App) -> Router {
             "/api/mode",
             get(move || async move { Json(json!({"private":private})) }),
         )
+        .route("/internal/idle", get(idle))
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/session", get(me).post(sign_in).delete(sign_out))
         .route("/api/items", get(media::items))
@@ -324,11 +347,40 @@ fn router(state: App) -> Router {
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let listen: SocketAddr = env::var("CINEMA_LISTEN")
+        .unwrap_or_else(|_| "127.0.0.1:8080".into())
+        .parse()?;
+    let mut local = listen;
+    local.set_ip(if listen.is_ipv4() {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    } else {
+        std::net::Ipv6Addr::LOCALHOST.into()
+    });
+    if env::args().nth(1).as_deref() == Some("idle") {
+        let status = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?
+            .get(format!("http://{local}/internal/idle"))
+            .send()
+            .await?
+            .status();
+        match status {
+            StatusCode::NO_CONTENT => return Ok(()),
+            StatusCode::CONFLICT => std::process::exit(75),
+            _ => anyhow::bail!("Unable to determine activity"),
+        }
+    }
     if env::args().nth(1).as_deref() == Some("health") {
         if env::var_os("CINEMA_INCOMING").is_some() {
             tokio::net::UnixStream::connect(env::var("CINEMA_TRANSFER_SOCKET")?).await?;
         } else {
-            reqwest::get("http://127.0.0.1:8080/healthz")
+            Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()?
+                .get(format!("http://{local}/healthz"))
+                .send()
                 .await?
                 .error_for_status()?;
         }
@@ -337,9 +389,6 @@ async fn main() -> anyhow::Result<()> {
     if env::args().nth(1).as_deref() == Some("transfer") {
         return downloads::worker().await;
     }
-    let listen: SocketAddr = env::var("CINEMA_LISTEN")
-        .unwrap_or_else(|_| "127.0.0.1:8080".into())
-        .parse()?;
     let origin = env::var("CINEMA_ORIGIN").unwrap_or_else(|_| format!("http://{listen}"));
     let url = reqwest::Url::parse(&origin)?;
     anyhow::ensure!(
@@ -378,12 +427,17 @@ async fn main() -> anyhow::Result<()> {
         removals: Mutex::default(),
         recycle: Mutex::default(),
         sessions: Mutex::default(),
+        playing: Mutex::default(),
         media,
         private,
         jobs,
     });
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("Cinema listening on {listen}");
-    axum::serve(listener, router(server)).await?;
+    axum::serve(
+        listener,
+        router(server).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

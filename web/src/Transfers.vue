@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted } from 'vue';
 import { api, errorText, size, clock } from './api';
 import Catalog from './Catalog.vue';
 defineProps<{ admin: boolean }>();
+const emit = defineEmits<{ play: [id: string] }>();
 type Limits = { down: number; up: number; peers: number };
 const limits = ref<Limits>();
 const saved = ref(false),
@@ -36,6 +37,7 @@ type Row = {
   state: string;
   size: number;
   target: string;
+  item?: string;
   progress?: { bytes: number; down: number; up: number };
 };
 const labels: Record<string, string> = {
@@ -47,7 +49,9 @@ const labels: Record<string, string> = {
   discarded: '已删除未完成文件',
   cancelled: '已取消，保留已有文件',
   removed: '影片已永久删除，可重新点片',
-  imported: '已入库，等待媒体库扫描',
+  imported: '文件已入库，等待媒体库索引',
+  importing: '正在整理入库',
+  unavailable: '文件已移出片库，请检查回收站',
 };
 const source = ref(''),
   file = ref<HTMLInputElement>(),
@@ -266,7 +270,24 @@ function command(j: Row, cmd: string) {
     <p v-if="!jobs.length">还没有任务。</p>
     <div class="queue-row" v-for="j in jobs" :key="j.id">
       <strong>{{ j.title }}</strong>
-      <p>{{ j.target === 'Movies' ? '电影' : '剧集' }} · {{ size(j.size) }} · {{ labels[j.state] }}</p>
+      <p>
+        {{ j.target === 'Movies' ? '电影' : '剧集' }} · {{ size(j.size) }} ·
+        {{ j.item ? '已识别，可播放' : labels[j.state] }}
+      </p>
+      <button class="primary" v-if="j.item" :disabled="busy" @click="emit('play', j.item)">
+        播放已入库影片
+      </button>
+      <button
+        v-else-if="admin && j.state === 'imported'"
+        :disabled="busy"
+        @click="
+          action(async () => {
+            await api('scan', {});
+          })
+        "
+      >
+        重新扫描片库
+      </button>
       <template v-if="j.progress">
         <progress :value="j.progress.bytes" :max="j.size" aria-label="下载进度"></progress>
         <p>

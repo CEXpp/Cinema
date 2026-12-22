@@ -41,10 +41,10 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
     if f.q.len() > 240 || f.genre.len() > 100 || f.genre.contains(['|', ',']) {
         return Err(INVALID);
     }
-    let path = if f.kind == "resume" {
-        "/UserItems/Resume"
-    } else {
-        "/Items"
+    let path = match f.kind.as_str() {
+        "resume" => "/UserItems/Resume",
+        "next" => "/Shows/NextUp",
+        _ => "/Items",
     };
     let mut q = s
         .request(&u, Method::GET, path)
@@ -54,13 +54,13 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
                 "Fields",
                 "Overview,Genres,OriginalTitle,People,DateCreated,MediaSources,Tags",
             ),
-            ("Limit", "48"),
+            ("Limit", if f.kind == "next" { "12" } else { "48" }),
             ("EnableUserData", "true"),
         ]);
     if !f.q.is_empty() {
         q = q.query(&[("SearchTerm", f.q.as_str())])
     }
-    if f.kind != "resume" {
+    if !matches!(f.kind.as_str(), "resume" | "next") {
         let types = match f.kind.as_str() {
             "movies" => "Movie",
             "series" => "Series",
@@ -134,6 +134,12 @@ pub async fn items(State(s): State<App>, h: HeaderMap, Query(f): Query<Filter>) 
         .ok_or(UPSTREAM)?
         .iter()
         .filter(|v| matches!(v["Type"].as_str(), Some("Episode" | "Series" | "Movie")))
+        .filter(|v| {
+            f.kind != "next"
+                || (v["Type"] == "Episode"
+                    && v["PlayAccess"] != "None"
+                    && v["UserData"]["Played"] != true)
+        })
         .map(card)
         .collect();
     Ok(Json(json!({"items":list,"total":data["TotalRecordCount"]})))
@@ -221,7 +227,7 @@ fn tracks(m: &Value) -> impl Iterator<Item = &Value> {
                 && t["IsExternal"] == true
                 && matches!(
                     t["Codec"].as_str(),
-                    Some("srt" | "subrip" | "vtt" | "webvtt")
+                    Some("srt" | "subrip" | "vtt" | "webvtt" | "ass" | "ssa")
                 )
         })
 }
@@ -308,21 +314,40 @@ pub async fn subtitle(
     if !path.starts_with(&root)
         || path.parent() != std::path::Path::new(m["Path"].as_str().ok_or(DENIED)?).parent()
         || !matches!(
-            path.extension().and_then(|v| v.to_str()),
-            Some("srt" | "vtt")
+            path.extension()
+                .and_then(|v| v.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("srt" | "vtt" | "ass" | "ssa")
         )
     {
         return Err(DENIED);
     }
     let real = tokio::fs::canonicalize(path).await.map_err(|_| DENIED)?;
-    if real != path || tokio::fs::metadata(&real).await.map_err(|_| DENIED)?.len() > 4_000_000 {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncReadExt;
+    if real != path {
         return Err(DENIED);
     }
-    Ok((
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        tokio::fs::read(real).await.map_err(|_| DENIED)?,
-    )
-        .into_response())
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(real)
+        .await
+        .map_err(|_| DENIED)?;
+    let meta = file.metadata().await.map_err(|_| DENIED)?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > 4_000_000 {
+        return Err(DENIED);
+    }
+    let mut bytes = Vec::new();
+    file.take(4_000_001)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| DENIED)?;
+    if bytes.len() > 4_000_000 {
+        return Err(DENIED);
+    }
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], bytes).into_response())
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -354,6 +379,14 @@ pub async fn report(
         return Err(DENIED);
     }
     checked(s.request(&u,Method::POST,path).json(&json!({"ItemId":key(&i)?,"MediaSourceId":key(&e.source)?,"PlaySessionId":e.sid,"PositionTicks":(e.position*10_000_000.) as u64,"PlayMethod":"DirectPlay","IsPaused":e.paused,"CanSeek":true}))).await?;
+    let mut playing = s.playing.lock().await;
+    let session = (u.device, e.sid);
+    playing.retain(|_, last| last.elapsed() < Duration::from_secs(120));
+    if e.event == "stop" {
+        playing.remove(&session);
+    } else {
+        playing.insert(session, Instant::now());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

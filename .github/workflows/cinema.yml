@@ -33,6 +33,7 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm run build
+          node --experimental-strip-types ../tests/subtitles.mjs
       - name: Check Rust
         run: |
           rustup toolchain install stable --profile minimal -c rustfmt -c clippy
@@ -42,6 +43,7 @@ jobs:
           cargo test --locked
           cargo build --locked
           python3 tests/integration.py --binary target/debug/cinema
+          python3 tests/queue_flow.py target/debug/cinema
       - name: Validate Compose
         working-directory: deploy
         run: |

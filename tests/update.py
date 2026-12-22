@@ -30,6 +30,27 @@ class Releases(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(RuntimeError):
                 validate({**run, name: bad}, repo, rev)
 
+    def test_activity(self):
+        with tempfile.TemporaryDirectory() as folder, patch("subprocess.run") as run_check:
+            root = Path(folder) / "cinema"
+            vault = Path(folder) / "cinema-vault"
+            root.mkdir()
+            vault.mkdir()
+            (vault / ".managed").touch()
+            with patch.dict(deploy.__globals__, ROOT=root):
+                busy = updater["busy"]
+                self.assertFalse(busy())
+                run_check.assert_not_called()
+                (root / ".check-activity").touch()
+                run_check.return_value.returncode = 0
+                self.assertFalse(busy())
+                self.assertEqual(run_check.call_count, 2)
+                run_check.return_value.returncode = 75
+                self.assertTrue(busy())
+                run_check.return_value.returncode = 1
+                with self.assertRaises(RuntimeError):
+                    busy()
+
     def test_artifact(self):
         tag = 'build-' + rev
         asset = dict(name='cinema.tar.gz', size=len(image), digest='sha256:'+sha,

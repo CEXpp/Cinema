@@ -58,7 +58,11 @@ const tab = ref('home'),
   query = ref(''),
   films = ref<Film[]>([]),
   resume = ref<Film[]>([]),
+  upcoming = ref<Film[]>([]),
   total = ref(0);
+const nextEpisodes = computed(() =>
+  upcoming.value.filter((episode) => !resume.value.some((film) => film.id === episode.id)),
+);
 const hero = computed(() => resume.value[0] || films.value[0]);
 const inHistory = computed(() => tab.value === 'history');
 const isHome = computed(() => tab.value === 'home' && !query.value.trim());
@@ -111,6 +115,14 @@ async function browse(more = false) {
     films.value = more ? films.value.concat(p.items) : p.items;
     if (r) resume.value = r.items;
     total.value = p.total;
+    if (isHome.value && !more) {
+      upcoming.value = [];
+      api<Page>('items?kind=next')
+        .then((result) => {
+          if (token === seq && isHome.value) upcoming.value = result.items;
+        })
+        .catch(() => {});
+    }
   } catch (e) {
     if (token === seq) error.value = errorText(e);
   } finally {
@@ -172,6 +184,7 @@ function reset() {
   detail.value = undefined;
   playback.value = undefined;
   resume.value = [];
+  upcoming.value = [];
   films.value = [];
   go('home');
 }
@@ -227,12 +240,15 @@ async function show(f: Film) {
 }
 async function play(f: Film, fromStart = false) {
   if (f.type === 'Series') return show(f);
+  return openPlayback(f.id, fromStart);
+}
+async function openPlayback(id: string, fromStart = false) {
   if (opening.value) return;
   opening.value = true;
   modalError.value = '';
   error.value = '';
   try {
-    const data = await api<Playback>('play/' + f.id, {});
+    const data = await api<Playback>('play/' + id, {});
     if (fromStart) data.item.position = 0;
     modal.value?.close();
     playback.value = data;
@@ -279,7 +295,7 @@ async function removeMovie(f: Film) {
 async function toggle(f: Film) {
   try {
     const val = await api<boolean>('favorites/' + f.id, !f.favorite);
-    for (const entry of [...films.value, ...resume.value, f])
+    for (const entry of [...films.value, ...resume.value, ...upcoming.value, f])
       if (entry.id === f.id) entry.favorite = val;
     if (!val && tab.value === 'favorites') await browse();
   } catch (e) {
@@ -388,7 +404,7 @@ function missing(e: Event) {
       <div v-if="error" class="notice" role="alert">
         {{ error }} <button @click="browse()">重试</button>
       </div>
-      <Transfers v-if="tab === 'transfer' && user.request" :admin="user.admin" />
+      <Transfers v-if="tab === 'transfer' && user.request" :admin="user.admin" @play="openPlayback" />
       <template v-else>
         <section v-if="isHome && hero" class="hero" :key="hero.id">
           <img v-if="hero.backdrop || hero.poster" :src="art(hero, true)" alt="" @error="missing" />
@@ -433,6 +449,32 @@ function missing(e: Event) {
                 ><i :style="{ width: percent(f) + '%' }"></i
               ></span>
               <strong>{{ title(f) }}</strong>
+            </button>
+          </div>
+        </section>
+        <section v-if="isHome && nextEpisodes.length" class="shelf" aria-label="接着追剧">
+          <div class="section-head">
+            <h2>接着追剧</h2>
+            <button @click="go('series')">全部剧集 <ArrowRight /></button>
+          </div>
+          <div class="strip">
+            <button
+              class="tile wide"
+              v-for="episode in nextEpisodes"
+              :key="episode.id"
+              @click="play(episode)"
+            >
+              <span class="cover">
+                <Clapperboard /><img
+                  v-if="episode.backdrop || episode.poster"
+                  :src="art(episode, true)"
+                  alt=""
+                  loading="lazy"
+                  @error="missing"
+                />
+                <small>下一集</small>
+              </span>
+              <strong>{{ title(episode) }}</strong>
             </button>
           </div>
         </section>

@@ -70,12 +70,24 @@ class Library(BaseHTTPRequestHandler):
                   "MediaStreams": [{"Type": "Video", "Codec": "h264", "Height": 720},
                                    {"Type": "Subtitle", "IsExternal": True, "Index": 1,
                                     "DisplayTitle": "简体中文", "Codec": "srt",
-                                    "Path": str(root / "library/Movies/Test/test.srt")}]}
+                                    "Path": str(root / "library/Movies/Test/test.srt")},
+                                   {"Type": "Subtitle", "IsExternal": True, "Index": 3,
+                                    "DisplayTitle": "双语", "Codec": "ass",
+                                    "Path": str(root / "library/Movies/Test/test.ASS")}]}
         movie = {"Id": FILM, "Type": "Movie", "Name": "日落之后", "ProductionYear": 2026,
                  "CommunityRating": 8.2, "Genres": ["短片", "旅行"],
                  "Overview": "沿着西海岸的公路，去看最后一班渡轮离港。",
                  "MediaSources": [source], "RunTimeTicks": 900000000,
                  "UserData": {"PlaybackPositionTicks": events[-1]["PositionTicks"] if events else 20000000}}
+        if path == "/Shows/NextUp":
+            assert query["UserId"] == [USER] and query["Limit"] == ["12"]
+            episode = {**movie, "Type": "Episode", "SeriesName": "海岸", "IndexNumber": 2}
+            return self.reply({"Items": [movie, episode, {**episode, "PlayAccess": "None"}],
+                               "TotalRecordCount": 3})
+        if path == "/Items" and "Path" in query.get("Fields", [""])[0].split(","):
+            assert query["UserId"] == [USER]
+            actual = {**movie, "Path": str(root/"library/Movies/Actual/fixture.mp4")}
+            return self.reply({"Items": [movie, actual], "TotalRecordCount": 2})
         if path in ["/Items", "/UserItems/Resume"]:
             return self.reply({"Items": [movie], "TotalRecordCount": 1})
         if path == f"/Items/{FILM}":
@@ -144,6 +156,8 @@ def test(origin, worker):
     call("/api/items?kind=movies&year=0", expected=400)
     call("/api/items?kind=movies&sort=rating&year=2026&watched=no")
     call("/api/items?kind=history")
+    upcoming = json.loads(call("/api/items?kind=next")[0])["items"]
+    assert len(upcoming) == 1 and upcoming[0]["episode"] == 2
     for k in ["home", "movies", "resume", "favorites"]:
         assert json.loads(call("/api/items?kind="+k)[0])["items"][0]["id"] == FILM
     call("/api/items?kind=episodes&parent=bad", expected=400)
@@ -156,13 +170,26 @@ def test(origin, worker):
     buf, headers = call(stream, expected=206, Range="bytes=3-10")
     assert buf == video[3:11] and headers["Content-Range"] == f"bytes 3-10/{len(video)}"
     assert call(stream, method="HEAD")[1]["Content-Length"] == str(len(video))
+    call("/internal/idle",expected=204)
     for event in ["start", "progress", "stop"]:
         call(f"/api/events/{FILM}", {"event": event, "source": SOURCE, "sid": playback["sid"],
                                      "position": 12.5, "paused": False}, 204)
+        call("/internal/idle",expected=204 if event=="stop" else 409)
     assert events[-1]["PositionTicks"] == 125000000
     if worker:
         assert b"-->" in call(f"/api/sub/{FILM}/{SOURCE}/1")[0]
         call(f"/api/sub/{FILM}/{SOURCE}/2", expected=403)
+        ass = root / "library/Movies/Test/test.ASS"
+        ass.write_bytes(b"[Events]\n")
+        assert call(f"/api/sub/{FILM}/{SOURCE}/3")[0] == ass.read_bytes()
+        linked = root / "other.ass"
+        os.link(ass, linked)
+        call(f"/api/sub/{FILM}/{SOURCE}/3", expected=403)
+        linked.unlink()
+        ass.unlink()
+        ass.symlink_to(ass.with_suffix(".srt"))
+        call(f"/api/sub/{FILM}/{SOURCE}/3", expected=403)
+        ass.unlink()
         torrent = (b"d4:infod6:lengthi12e4:name8:test.mp412:piece lengthi16384e6:pieces20:"
                    + b"0" * 20 + b"ee")
         plan = json.loads(call("/api/preview", {"source": base64.b64encode(torrent).decode()})[0])
