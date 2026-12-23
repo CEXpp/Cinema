@@ -179,7 +179,7 @@ onMounted(() => dialog.value?.showModal());
                 <option v-for="v in intervals" :key="v" :value="v">{{ v }} 秒</option>
               </select>
             </label>
-            <div class="option">播放方式<span>原画直放</span></div>
+            <div class="option">播放方式<span>原画优先 · 本机兼容</span></div>
           </section>
           <section @pointerenter="symbol = 'captions'" @focusin="symbol = 'captions'">
             <h2>字幕</h2>

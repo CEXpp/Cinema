@@ -277,9 +277,17 @@ async fn guard(State(s): State<App>, req: Request, next: Next) -> Response {
     {
         return DENIED.into_response();
     }
-    // The bundled codec worker runs its own WASM, with no network, child
-    // workers or external scripts. Documents retain their original policy.
-    let codec_worker = req.uri().path() == "/assets/dolby.worker.js";
+    // Decoder code stays in dedicated, fixed, same-origin workers. Only the
+    // HEVC worker imports a companion JS file and WASM from this site.
+    let codec_worker = matches!(
+        req.uri().path(),
+        "/assets/dolby.worker.js"
+            | "/assets/dts.worker.js"
+            | "/assets/truehd.worker.js"
+            | "/assets/aac.worker.js"
+            | "/assets/prores.worker.js"
+    );
+    let hevc_worker = req.uri().path() == "/assets/hevc/decode-worker.js";
     let mut resp = next.run(req).await;
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
@@ -287,7 +295,9 @@ async fn guard(State(s): State<App>, req: Request, next: Next) -> Response {
         ("referrer-policy", "no-referrer"),
         (
             "content-security-policy",
-            if codec_worker {
+            if hevc_worker {
+                "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            } else if codec_worker {
                 "default-src 'none'; script-src 'wasm-unsafe-eval'; worker-src 'none'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
             } else {
                 "default-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"

@@ -2,19 +2,26 @@
 
 一套为家庭自托管的中文影院。用浏览器打开自己的片库，在手机、平板和电视上使用兼容 Jellyfin 的客户端，按账号同步收藏和观看进度。
 
-## 网页播放与杜比音轨
+## 网页和原生播放器
 
-默认直放原文件。当影片的默认内嵌音轨是 AC-3 或 E-AC-3，且浏览器无法原生处理时，网页会按需加载本机解码器，将声音混合成立体声，用 Opus 或 AAC 播放。视频压缩数据原样保留。支持的浏览器可在「播放设置 → 声音输出」切换「自动」「本机解码」与「原始音轨直放」。立体声模式不保留 Atmos 对象音效。
+网页默认优先直放。选择「播放设置 → 音轨」可切换内嵌音轨，包括没有开放音轨菜单的浏览器。切换时保留时间、暂停状态、倍速、音量和已选字幕。「声音输出」支持自动、本机立体声、本机处理画面和声音、默认音轨原始直放。自动模式会在已知不兼容、原生解码失败或浏览器报告持续没有解出音频时尝试本机处理。解码失败时可换轨或切换到兼容客户端。
 
-本机处理支持 MKV 和 MP4，依赖 HTTPS 或本机回环地址、Media Source Extensions、WebCodecs 音频编码和设备对原视频格式的播放支持。跨段跳转需要重新缓冲。服务器只提供文件范围读取，不转换音视频，也不写入新的影片文件。
+| 播放路径 | 能力与限制 |
+| --- | --- |
+| 原始直放 | 浏览器自行解码。能处理的容器、画面和多声道输出取决于平台。 |
+| 本机立体声 | 支持常见 MKV、MP4、WebM、MOV 和 MPEG-TS 组合。按需载入 AC-3、E-AC-3、DTS 和 TrueHD 解码器，其他音轨依赖本机能力。尽量保留视频压缩数据，混合声音为双声道 Opus 或 AAC。不会保留 Atmos 对象音效或多声道直通。 |
+| 本机处理画面和声音 | 优先使用 WebCodecs，提供 HEVC 和 ProRes 解码扩展，尝试在设备上编码为 H.264 或 VP9。需要足够的算力，可能损失 HDR、色深和画质。4K 实时性取决于设备。 |
+| 原生客户端 | Android 手机和平板使用 [Findroid](https://github.com/jarnedemeulemeester/findroid)，硬解异常时可以切换到 mpv 并关闭硬件解码。iOS、iPadOS 和电视请按系统选择 [Jellyfin 客户端](https://jellyfin.org/downloads/clients/)。使用独立的原生客户端入口，网页里的解码器只在网页内运行。 |
 
-浏览器使用 [Mediabunny](https://github.com/Vanilagy/mediabunny) 和 [@mediabunny/ac3](https://mediabunny.dev/guide/extensions/ac3)（MPL-2.0）。后者包含 FFmpeg 的本地编解码组件（LGPL-2.1 或更新），见 [FFmpeg 对应源码](https://github.com/FFmpeg/FFmpeg/tree/60a2818f76dcd1fee3155b1791304af104a0fc1b)。网站随附 `/licenses/mediabunny.txt`、`/licenses/ffmpeg.txt` 和 `/licenses/ffmpeg-build.txt`。可按构建说明替换独立的 `/assets/dolby.worker.js` 后重新构建。
+本机处理需要 HTTPS 或回环地址、Media Source 或 Managed Media Source 和设备支持的编码器。服务器按范围传输原文件，不转换音视频或创建副本。拖动到未缓冲处需要重新读取。AVI 中的 MPEG-4 Part 2、MPEG-2 视频及 ALAC 音轨在 Chromium 上可能仍无法播放，建议使用支持相应格式的原生客户端。接口返回可直放只反映协商结果，设备端仍需具备实际的解码和输出能力。
+
+网页使用 [Mediabunny](https://github.com/Vanilagy/mediabunny) 与相关扩展、hevc.js 和 turbores。解码组件独立部署在本站，按需加载。包含 FFmpeg 组件的扩展附带 LGPL 许可和对应版本的构建说明，见 `/licenses/ffmpeg.txt`、`/licenses/ffmpeg-build.txt` 和 `/licenses/ffmpeg-build-{dts,truehd,aac-encoder}.txt`。可按构建说明替换独立的 Worker 并重新构建。其他许可见 `/licenses/mediabunny.txt`、`/licenses/hevc.txt`、`/licenses/hevc-plugin.txt` 和 `/licenses/turbores.txt`。
 
 ## 功能
 
 - Vue 3 首页按当前片库显示续播、追剧、分类、制片厂和影片横排。电影和剧集页支持筛选、排序和选集。按 `/` 搜索，按 `Esc` 清空或退出。搜索记录只保留在当前页面会话，独立片库不记录。
 - 右上角设置可管理账号和片库，调整默认倍速、快进快退间隔及字幕偏好。这些播放偏好保存在当前浏览器。
-- 自研播放器支持原画直放、拖动、快进快退、倍速、全屏、画中画、版本选择、外挂 SRT / VTT / ASS / SSA 和本机字幕。支持常见中文编码、字号和正负 60 秒的时间校准。本机文件在浏览器内处理，ASS 和 SSA 只显示文本，忽略特效和绘图。可用音轨取决于浏览器暴露的能力。
+- 自研播放器支持原画直放、拖动、快进快退、倍速、全屏、画中画、版本选择、外挂 SRT / VTT / ASS / SSA 和本机字幕。支持常见中文编码、字号和正负 60 秒的时间校准。本机文件在浏览器内处理，ASS 和 SSA 只显示文本，忽略特效和绘图。
 - Rust 服务内嵌网页，代理 Jellyfin 用户认证、媒体查询、HTTP Range 和播放进度。浏览器只持有 HttpOnly 会话 Cookie。重启服务或 12 小时后需要重新登录。
 - 进入「点片」先看近两个自然年的热门电影和中文简介，可切换今年新片、高分精选、最近收录和经典热榜。电视剧按更新浏览单集。点海报多选，序号表示下载顺序。用卡片下方的菜单切换版本，点片名查看详情。切换分类和加载更多时保留选择。点击底部「下载」提交勾选的项目，每批至多 100 项。
 - 批量下载按勾选顺序逐一执行。提交时按目录大小额外预留 1%（每项最多额外 16 MiB），超过预留的项目等待管理员确认。任务失败或五分钟没有文件进度会让后面的任务继续。重启后未完成任务暂停，管理员可以恢复。
@@ -23,7 +30,7 @@
 - 账号设置可修改密码。管理员可创建家庭及电视账号、为家人授权点片、停用与恢复访问、刷新片库、恢复或永久删除回收站中的影片。
 - Docker Compose 提供网页入口、Jellyfin、独立的下载进程和可选的原生客户端入口。main 通过测试后发布受校验的镜像，服务器自动拉取并检查。可启用播放和下载期间暂缓升级的保护。
 
-网页只请求原始媒体文件，解码由设备负责。没有内置浏览器本地转码器。设备不支持某种封装、视频、音频或字幕时，请改用兼容客户端或已有的其他版本。原生客户端入口启用前，须在 Jellyfin 禁用每个用户的视频转码、音频转码和重封装。
+网页只请求原始媒体文件，解码由设备负责。设备不支持某种封装、视频、音频或字幕时，请改用兼容客户端或已有的其他版本。原生客户端入口启用前，须在 Jellyfin 禁用每个用户的视频转码、音频转码和重封装。
 
 家庭和独立片库使用不同的 Jellyfin 实例。独立模式通过单独的 Compose 项目、媒体路径、账号和网络隔离，支持本地编号识别与分类标签。移除仅限独立目录里的单版本电影，先进入回收站，永久删除需要再次输入片名。
 
@@ -69,6 +76,13 @@ cargo run --locked -- serve
 | `src/downloads/engine.rs` | 通过 Unix 套接字通信的 librqbit 进程 |
 | `src/downloads/catalog.rs` | 公开授权索引、HTTP 分段续传和文件校验 |
 | `deploy` | Compose、TLS 入口和受限发布命令 |
+
+### 可选的播放回归测试
+
+用带 x264、x265、VP9、DTS、TrueHD 和 E-AC-3 编码器的 FFmpeg 执行 `python tests/codec_fixtures.py /tmp/cinema-samples`。使用新目录，仅在本机隔离的 Jellyfin 电影库中读取这些合成声画，关闭该测试账号的音视频转码和重封装。让本机 Cinema 连接这个测试库。通过环境变量 `CINEMA_FIXTURE_USER` 和 `CINEMA_FIXTURE_PASSWORD` 提供临时测试账号。
+
+- `python tests/native_profiles.py --port 8096` 在 Jellyfin 的回环端口模拟手机、平板、电视和受限 iPad 配置，检查播放协商、禁用转码、音轨及原片的首段和中段响应。
+- `python tests/device_playback.py --port 8080 --channel chrome` 使用 Python Playwright 和本机浏览器验证视频帧、中置测试音频率、暂停切轨、播放位置及本机画面转换。可换为 `msedge`。使用实际测试端口。
 
 ## 使用边界
 

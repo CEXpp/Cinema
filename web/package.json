@@ -8,7 +8,13 @@
     "dev": "vite"
   },
   "dependencies": {
+    "@hevcjs/core": "1.9.3",
+    "@hevcjs/mediabunny-plugin": "0.2.0",
+    "@mediabunny/aac-encoder": "1.66.8",
     "@mediabunny/ac3": "1.66.8",
+    "@mediabunny/dts": "1.66.8",
+    "@mediabunny/prores": "1.66.8",
+    "@mediabunny/truehd": "1.66.8",
     "lucide-vue-next": "^0.548.0",
     "mediabunny": "1.66.8",
     "vue": "^3.5.18"
