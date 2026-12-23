@@ -81,6 +81,9 @@ class Library(BaseHTTPRequestHandler):
         source = {"Id": SOURCE, "Protocol": "File", "VideoType": "VideoFile",
                   "Path": str(root / "library/Movies/Test/test.mp4"), "Container": "mp4", "Size": len(video),
                   "MediaStreams": [{"Type": "Video", "Codec": "h264", "Height": 720},
+                                   {"Type": "Audio", "Codec": "eac3", "Channels": 6, "Language": "eng",
+                                    "IsDefault": True, "DisplayTitle": "English 5.1", "Path": "hidden"},
+                                   {"Type": "Audio", "Codec": "aac", "IsExternal": True},
                                    {"Type": "Subtitle", "IsExternal": True, "Index": 1,
                                     "DisplayTitle": "简体中文", "Codec": "srt",
                                     "Path": str(root / "library/Movies/Test/test.srt")},
@@ -152,7 +155,14 @@ def test(origin, worker):
                 cookie = value.split(";")[0]
             return buf, res.headers
 
-    assert b'id="app"' in call("/")[0]
+    home, headers = call("/")
+    assert b'id="app"' in home
+    assert "wasm-unsafe-eval" not in headers["Content-Security-Policy"]
+    worker_js, worker_headers = call("/assets/dolby.worker.js")
+    assert worker_js and "javascript" in worker_headers["Content-Type"]
+    csp = worker_headers["Content-Security-Policy"]
+    assert "connect-src 'none'" in csp and "script-src 'wasm-unsafe-eval'" in csp
+    assert "default-src 'none'" in csp and "worker-src 'none'" in csp
     stream = f"/api/file/{FILM}/{SOURCE}"
     call(stream, expected=401)
     login = {"username": "viewer", "password": PASSWORD}
@@ -182,6 +192,9 @@ def test(origin, worker):
     call(f"/api/favorites/{FILM}", False)
     playback = json.loads(call(f"/api/play/{FILM}", {})[0])
     assert playback["sources"][0]["id"] == SOURCE
+    assert playback["sources"][0]["audio"] == [
+        {"codec":"eac3", "channels":6, "language":"eng", "label":"English 5.1", "default":True}
+    ]
     call(f"/api/file/{FILM}/{USER}", expected=403)
     call(f"/api/file/{USER}/{SOURCE}", expected=404)
     buf, headers = call(stream, expected=206, Range="bytes=3-10")

@@ -2,6 +2,14 @@
 
 一套为家庭自托管的中文影院。用浏览器打开自己的片库，在手机、平板和电视上使用兼容 Jellyfin 的客户端，按账号同步收藏和观看进度。
 
+## 网页播放与杜比音轨
+
+默认直放原文件。当影片的默认内嵌音轨是 AC-3 或 E-AC-3，且浏览器无法原生处理时，网页会按需加载本机解码器，将声音混合成立体声，用 Opus 或 AAC 播放。视频压缩数据原样保留。支持的浏览器可在「播放设置 → 声音输出」切换「自动」「本机解码」与「原始音轨直放」。立体声模式不保留 Atmos 对象音效。
+
+本机处理支持 MKV 和 MP4，依赖 HTTPS 或本机回环地址、Media Source Extensions、WebCodecs 音频编码和设备对原视频格式的播放支持。跨段跳转需要重新缓冲。服务器只提供文件范围读取，不转换音视频，也不写入新的影片文件。
+
+浏览器使用 [Mediabunny](https://github.com/Vanilagy/mediabunny) 和 [@mediabunny/ac3](https://mediabunny.dev/guide/extensions/ac3)（MPL-2.0）。后者包含 FFmpeg 的本地编解码组件（LGPL-2.1 或更新），见 [FFmpeg 对应源码](https://github.com/FFmpeg/FFmpeg/tree/60a2818f76dcd1fee3155b1791304af104a0fc1b)。网站随附 `/licenses/mediabunny.txt`、`/licenses/ffmpeg.txt` 和 `/licenses/ffmpeg-build.txt`。可按构建说明替换独立的 `/assets/dolby.worker.js` 后重新构建。
+
 ## 功能
 
 - Vue 3 首页按当前片库显示续播、追剧、分类、制片厂和影片横排。电影和剧集页支持筛选、排序和选集。按 `/` 搜索，按 `Esc` 清空或退出。搜索记录只保留在当前页面会话，独立片库不记录。

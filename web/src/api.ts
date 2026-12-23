@@ -32,6 +32,13 @@ export type Source = {
   container: string;
   height: number;
   size: number;
+  audio?: {
+    codec: string | null;
+    channels: number | null;
+    language: string | null;
+    label: string | null;
+    default: boolean;
+  }[];
   subs: { index: number; title: string }[];
 };
 export type Playback = { sid: string; item: Film; sources: Source[] };
