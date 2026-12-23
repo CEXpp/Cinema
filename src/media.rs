@@ -248,11 +248,17 @@ pub async fn start(State(s): State<App>, h: HeaderMap, Path(i): Path<String>) ->
         return Err(INVALID);
     }
     let v=read(s.request(&u,Method::POST,&format!("/Items/{i}/PlaybackInfo")).json(&json!({"UserId":u.id,"EnableDirectPlay":true,"EnableDirectStream":false,"EnableTranscoding":false,"AutoOpenLiveStream":false}))).await?;
-    let list:Vec<_>=sources(&v).map(|m|{
- let sub:Vec<_>=tracks(m).map(|t|json!({"index":t["Index"],"title":t["DisplayTitle"]})).collect();
- let video=m["MediaStreams"].as_array().and_then(|a|a.iter().find(|t|t["Type"]=="Video"));
- json!({"id":m["Id"],"container":m["Container"],"name":m["Name"],"size":m["Size"],"codec":video.map(|t|&t["Codec"]),"height":video.map(|t|&t["Height"]),"subs":sub})
- }).collect();
+    let list: Vec<_> = sources(&v).map(|m| {
+        let sub: Vec<_> = tracks(m).map(|t| json!({"index":t["Index"],"title":t["DisplayTitle"]})).collect();
+        let streams = m["MediaStreams"].as_array().into_iter().flatten();
+        let video = streams.clone().find(|t| t["Type"] == "Video");
+        // Embedded audio only. Do not expose Jellyfin paths or URLs to the player.
+        let audio: Vec<_> = streams.filter(|t| t["Type"] == "Audio" && t["IsExternal"] != true)
+            .map(|t| json!({"codec":t["Codec"], "channels":t["Channels"], "label":t["DisplayTitle"],
+                "language":t["Language"], "default":t["IsDefault"] == true})).collect();
+        json!({"id":m["Id"],"container":m["Container"],"name":m["Name"],"size":m["Size"],
+            "codec":video.map(|t|&t["Codec"]),"height":video.map(|t|&t["Height"]),"subs":sub,"audio":audio})
+    }).collect();
     if list.is_empty() {
         return Err(Fault(
             StatusCode::UNPROCESSABLE_ENTITY,
