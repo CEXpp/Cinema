@@ -31,16 +31,48 @@ const current = ref(item.position),
 const sourceIndex = ref(0),
   source = computed(() => sources[sourceIndex.value]!);
 const file = computed(() => '/api/file/' + item.id + '/' + source.value.id);
-const defaultTrack = computed(() => Math.max(0, source.value.audio?.findIndex((t) => t.default) ?? 0));
-const soundtrack = computed(() => source.value.audio?.[defaultTrack.value]);
-const dolby = computed(() => /^(eac3|ac3)$/i.test(soundtrack.value?.codec || ''));
-const output = ref<'auto' | 'native' | 'local'>('auto');
+const tracks = computed(() => source.value.audio ?? []);
+const defaultTrack = computed(() =>
+  Math.max(
+    0,
+    tracks.value.findIndex((t) => t.default),
+  ),
+);
+const chosenTrack = ref<number>();
+const trackIndex = computed(() => chosenTrack.value ?? defaultTrack.value);
+const soundtrack = computed(() => tracks.value[trackIndex.value]);
+type OutputMode = 'auto' | 'native' | 'local' | 'video';
+const output = ref<OutputMode>('auto');
+const fallback = ref(false);
+const converted = ref(false);
+const retryVideo = ref(false);
+const processVideo = computed(() => output.value === 'video' || retryVideo.value);
 const local = computed(() => {
-  if (!dolby.value || output.value === 'native') return false;
-  if (output.value === 'local') return true;
-  const codec = soundtrack.value?.codec?.toLowerCase() === 'ac3' ? 'ac-3' : 'ec-3';
-  return !document.createElement('audio').canPlayType('audio/mp4; codecs="' + codec + '"');
+  if (output.value === 'native') return false;
+  if (
+    output.value !== 'auto' ||
+    fallback.value ||
+    chosenTrack.value !== undefined ||
+    defaultTrack.value > 0
+  )
+    return true;
+  const codec = soundtrack.value?.codec?.toLowerCase() || '';
+  if (/^(ac3|eac3)$/.test(codec)) {
+    const mp4 = codec === 'ac3' ? 'ac-3' : 'ec-3';
+    if (!document.createElement('audio').canPlayType('audio/mp4; codecs="' + mp4 + '"')) return true;
+  }
+  return (
+    /^(dts|dca|truehd|mlp|pcm_)/.test(codec) ||
+    /^(mpegts|ts|m2ts)(,|$)/i.test(source.value.container) ||
+    /^prores/i.test(source.value.codec)
+  );
 });
+const engineKey = computed(() =>
+  [source.value.id, local.value, trackIndex.value, processVideo.value].join('/'),
+);
+const modeLabel = computed(() =>
+  !local.value ? '原画直放' : converted.value ? '本机处理画面和声音' : '原画 · 本机立体声',
+);
 const localIssue = ref('');
 const buffering = ref(false);
 let waitTimer = 0;
@@ -62,31 +94,67 @@ function timeUpdate() {
   // distinguish a dropped track from a silent scene or a user's mute choice.
   if (
     output.value === 'auto' &&
-    dolby.value &&
+    tracks.value.length > 0 &&
     !local.value &&
     !v.seeking &&
     !v.paused &&
     v.currentTime >= checkAudioAt &&
-    v.webkitAudioDecodedByteCount === 0 &&
+    (v.webkitAudioDecodedByteCount === 0 ||
+      audioTracks()?.length === 0 ||
+      (!v.videoWidth && !!source.value.codec)) &&
     !v.muted &&
     v.volume > 0
   ) {
-    setOutput('local');
+    rememberPosition();
+    fallback.value = true;
   }
 }
 let dispose: (() => void) | undefined;
+let resume = true;
+let initialized = false;
+function rememberPosition() {
+  const v = video.value;
+  if (!v || v.readyState < 1) return;
+  if (Number.isFinite(v.currentTime)) startAt = v.currentTime;
+  if (!v.error) resume = !v.paused;
+}
+const attempted = new Set<number>();
 function localFailed(error: unknown) {
-  console.warn('Local audio playback failed', error);
+  if (!local.value) return;
+  console.warn('Local playback failed', error instanceof Error ? error.name : 'media');
+  rememberPosition();
+  const codec = [source.value.codec, soundtrack.value?.codec].filter(Boolean).join(' / ').toUpperCase();
+  if (output.value === 'auto' && !retryVideo.value) {
+    attempted.add(trackIndex.value);
+    const other = tracks.value.findIndex(
+      (t, i) =>
+        !attempted.has(i) && /^(aac|ac3|eac3|mp3|opus|vorbis|flac|dts|truehd|pcm_)/i.test(t.codec || ''),
+    );
+    if (other >= 0) {
+      chosenTrack.value = other;
+      localIssue.value = '音轨处理失败，已切换到第 ' + (other + 1) + ' 条音轨。';
+      controls();
+      return;
+    }
+  }
+  if (output.value === 'video' && source.value.codec?.toLowerCase() !== 'prores') {
+    output.value = 'local';
+    localIssue.value = '本机画面转换失败，已尝试保留原画并仅处理音轨。';
+    controls();
+    return;
+  }
   localIssue.value =
-    '本机音轨处理失败，已恢复原始直放。若仍无声，请在播放设置中重试或使用 Jellyfin 客户端。';
+    codec + ' 本机处理失败，已尝试原始直放。若无声，请切换音轨或用兼容的 Jellyfin 客户端。';
+  chosenTrack.value = undefined;
+  retryVideo.value = false;
   output.value = 'native';
-  startAt = video.value?.currentTime || startAt;
   controls();
 }
 watch(
   video,
   async (v, _, onCleanup) => {
     ready();
+    converted.value = false;
     if (!v || !local.value) return;
     waitForMedia();
     let canceled = false;
@@ -96,17 +164,30 @@ watch(
       dispose = undefined;
     });
     try {
-      const { playDolby } = await import('./dolby');
+      const { playLocal } = await import('./dolby');
       if (!canceled)
-        dispose = playDolby(v, file.value, defaultTrack.value, startAt, item.duration, localFailed);
+        dispose = playLocal(
+          v,
+          file.value,
+          trackIndex.value,
+          startAt,
+          item.duration,
+          processVideo.value,
+          (mode) => (converted.value = mode !== 'copy'),
+          localFailed,
+        );
     } catch (err) {
       if (!canceled) localFailed(err);
     }
   },
   { flush: 'post' },
 );
-function setOutput(value: 'native' | 'local' | 'auto') {
-  startAt = video.value?.currentTime ?? startAt;
+function setOutput(value: OutputMode) {
+  retryVideo.value = false;
+  attempted.clear();
+  rememberPosition();
+  if (value === 'native') chosenTrack.value = undefined;
+  fallback.value = false;
   output.value = value;
   localIssue.value = '';
   problem.value = '';
@@ -147,7 +228,7 @@ function toggle() {
   const v = video.value;
   if (v?.paused)
     v.play().catch(() => {
-      if (v.error) failed();
+      if (v.error && video.value === v) failed();
     });
   else v?.pause();
 }
@@ -179,11 +260,35 @@ function paused() {
 }
 function failed() {
   if (local.value) {
+    if (
+      output.value === 'auto' &&
+      !converted.value &&
+      !retryVideo.value &&
+      [3, 4].includes(video.value?.error?.code ?? 0)
+    ) {
+      rememberPosition();
+      retryVideo.value = true;
+      return;
+    }
     localFailed(video.value?.error?.message);
     return;
   }
+  if (output.value === 'auto' && [3, 4].includes(video.value?.error?.code ?? 0)) {
+    rememberPosition();
+    fallback.value = true;
+    return;
+  }
+  ready();
+  controls();
   problem.value =
-    '当前浏览器无法播放这个版本。请检查网络、尝试其他版本或使用兼容客户端。服务器不会自动转码。';
+    video.value?.error?.code === 2
+      ? '读取失败，请检查网络。'
+      : '无法播放 ' +
+        [source.value.container?.split(',')[0], source.value.codec, soundtrack.value?.codec]
+          .filter(Boolean)
+          .join(' / ')
+          .toUpperCase() +
+        '。请换版本，或用 Findroid 的 mpv 等兼容播放器。';
 }
 function full() {
   if (document.fullscreenElement) document.exitFullscreen();
@@ -228,13 +333,13 @@ function key(e: KeyboardEvent) {
       full();
       break;
     case 'm':
-      v.muted = !v.muted;
+      toggleMute(v);
       break;
     case 'arrowup':
-      v.volume = Math.min(1, v.volume + 0.05);
+      setVolume(v, v.volume + 0.05);
       break;
     case 'arrowdown':
-      v.volume = Math.max(0, v.volume - 0.05);
+      setVolume(v, v.volume - 0.05);
       break;
     default:
       return;
@@ -309,14 +414,29 @@ function chooseFile(e: Event) {
 function audioTracks() {
   return (video.value as (HTMLVideoElement & { audioTracks?: AudioList }) | undefined)?.audioTracks;
 }
+function toggleMute(v: HTMLVideoElement) {
+  if (!v.volume) {
+    v.volume = 0.5;
+    v.muted = false;
+  } else v.muted = !v.muted;
+}
+function setVolume(v: HTMLVideoElement, value: number) {
+  v.volume = Math.max(0, Math.min(1, value));
+  if (value > 0) v.muted = false;
+}
 function changeAudio(n: number) {
+  if (tracks.value.length > 1) {
+    setOutput(output.value === 'native' ? 'auto' : output.value);
+    chosenTrack.value = n;
+    return;
+  }
   const list = audioTracks();
   if (list) Array.from(list).forEach((a, i) => (a.enabled = i === n));
 }
 let startAt = item.position;
 function setup() {
   const v = video.value!;
-  duration.value = v.duration;
+  duration.value = Number.isFinite(v.duration) ? v.duration : item.duration;
   checkAudioAt = startAt + 2;
   seek(startAt);
   v.playbackRate = speed.value;
@@ -325,14 +445,22 @@ function setup() {
   audio.value = Array.from(audioTracks() || []).map(
     (t, i) => t.label || t.language || '音轨 ' + (i + 1),
   );
-  const sub =
-    captions.value === 0
-      ? undefined
-      : captions.value === 2
-        ? source.value.subs[0]
-        : source.value.subs.find((t) => /简体|简中|中文|chi|zho|chs/i.test(t.title));
-  subtitle.value = sub ? String(sub.index) : '';
-  setSub();
+  if (!initialized) {
+    initialized = true;
+    const sub =
+      captions.value === 0
+        ? undefined
+        : captions.value === 2
+          ? source.value.subs[0]
+          : source.value.subs.find((t) => /简体|简中|中文|chi|zho|chs/i.test(t.title));
+    subtitle.value = sub ? String(sub.index) : '';
+    setSub();
+  }
+  if (!resume) {
+    ready();
+    controls();
+    return;
+  }
   v.play().catch(() => {
     ready();
     controls();
@@ -348,6 +476,12 @@ async function switchSource(n: number) {
   problem.value = '';
   output.value = 'auto';
   localIssue.value = '';
+  initialized = false;
+  retryVideo.value = false;
+  attempted.clear();
+  resume = true;
+  fallback.value = false;
+  chosenTrack.value = undefined;
   sourceIndex.value = n;
 }
 function background() {
@@ -406,7 +540,7 @@ onBeforeUnmount(() => {
   >
     <div class="screen" style="width: 100%; height: 100%; background: #000">
       <video
-        :key="source.id + String(local)"
+        :key="engineKey"
         ref="video"
         :src="local ? undefined : file"
         playsinline
@@ -446,14 +580,12 @@ onBeforeUnmount(() => {
       <div class="control-top">
         <button aria-label="返回片库" @click="exit"><ArrowLeft /></button
         ><strong>{{ title(item) }}</strong
-        ><small>{{ local ? '原画 · 本机立体声' : '原画直放' }}</small>
+        ><small>{{ modeLabel }}</small>
       </div>
       <p v-if="problem || localIssue || msg" class="video-error" role="alert">
         {{ problem || localIssue || msg }}
       </p>
-      <p v-else-if="buffering && local && !settings" class="media-wait" role="status">
-        正在缓冲原画与本机音轨…
-      </p>
+      <p v-else-if="buffering && local && !settings" class="media-wait" role="status">正在缓冲音视频…</p>
       <button
         v-if="!playing && !problem && !settings && !buffering"
         class="center-play"
@@ -475,18 +607,17 @@ onBeforeUnmount(() => {
             · {{ soundtrack.codec.toUpperCase() }} {{ soundtrack.channels === 6 ? '5.1' : '' }}</template
           >
         </p>
-        <label v-if="dolby"
+        <label v-if="tracks.length || local || localIssue"
           >声音输出
           <select
             aria-label="声音输出"
             :value="output"
-            @change="
-              setOutput(($event.target as HTMLSelectElement).value as 'auto' | 'local' | 'native')
-            "
+            @change="setOutput(($event.target as HTMLSelectElement).value as OutputMode)"
           >
-            <option value="auto">自动{{ local ? ' · 本机立体声' : ' · 原始音轨' }}</option>
+            <option value="auto">自动 · {{ modeLabel }}</option>
             <option value="local">本机解码 · 立体声</option>
-            <option value="native">原始音轨直放</option>
+            <option value="video">本机处理画面和声音</option>
+            <option value="native">原始直放 · 默认音轨</option>
           </select>
         </label>
         <label v-if="sources.length > 1"
@@ -499,7 +630,25 @@ onBeforeUnmount(() => {
             </option>
           </select></label
         >
-        <label v-if="!local && audio.length > 1"
+        <label v-if="tracks.length > 1"
+          >音轨<select
+            aria-label="音轨"
+            :value="trackIndex"
+            @change="changeAudio(Number(($event.target as HTMLSelectElement).value))"
+          >
+            <option v-for="(a, i) in tracks" :key="i" :value="i">
+              {{ i + 1 }} ·
+              {{
+                a.label ||
+                [a.language, a.codec?.toUpperCase(), a.channels ? a.channels + ' 声道' : '']
+                  .filter(Boolean)
+                  .join(' · ') ||
+                '音轨'
+              }}{{ a.default ? ' · 默认' : '' }}
+            </option>
+          </select></label
+        >
+        <label v-else-if="!local && audio.length > 1"
           >音轨<select @change="changeAudio(Number(($event.target as HTMLSelectElement).value))">
             <option v-for="(a, n) in audio" :key="n" :value="n">{{ a }}</option>
           </select></label
@@ -578,8 +727,8 @@ onBeforeUnmount(() => {
           <button :aria-label="'快退' + skip + '秒'" @click="seek(current - skip)"><RotateCcw /></button>
           <button :aria-label="'快进' + skip + '秒'" @click="seek(current + skip)"><RotateCw /></button>
           <span>{{ clock(current) }} / {{ clock(duration) }}</span>
-          <button aria-label="静音" @click="video!.muted = !muted">
-            <VolumeX v-if="muted" /><Volume2 v-else />
+          <button aria-label="静音" @click="toggleMute(video!)">
+            <VolumeX v-if="muted || !volume" /><Volume2 v-else />
           </button>
           <input
             class="vol"
@@ -589,7 +738,7 @@ onBeforeUnmount(() => {
             max="1"
             step=".01"
             :value="volume"
-            @input="video!.volume = Number(($event.target as HTMLInputElement).value)"
+            @input="setVolume(video!, Number(($event.target as HTMLInputElement).value))"
           />
           <button
             v-if="pip"

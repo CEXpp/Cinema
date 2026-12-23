@@ -158,11 +158,20 @@ def test(origin, worker):
     home, headers = call("/")
     assert b'id="app"' in home
     assert "wasm-unsafe-eval" not in headers["Content-Security-Policy"]
-    worker_js, worker_headers = call("/assets/dolby.worker.js")
+    for name in ("dolby", "dts", "truehd", "aac", "prores"):
+        worker_js, worker_headers = call(f"/assets/{name}.worker.js")
+        assert worker_js and "javascript" in worker_headers["Content-Type"]
+        csp = worker_headers["Content-Security-Policy"]
+        assert "connect-src 'none'" in csp and "script-src 'wasm-unsafe-eval'" in csp
+        assert "default-src 'none'" in csp and "worker-src 'none'" in csp
+    worker_js, worker_headers = call("/assets/hevc/decode-worker.js")
     assert worker_js and "javascript" in worker_headers["Content-Type"]
     csp = worker_headers["Content-Security-Policy"]
-    assert "connect-src 'none'" in csp and "script-src 'wasm-unsafe-eval'" in csp
-    assert "default-src 'none'" in csp and "worker-src 'none'" in csp
+    assert "connect-src 'self'" in csp and "script-src 'self' 'wasm-unsafe-eval'" in csp
+    assert "worker-src 'none'" in csp
+    wasm, headers = call("/assets/hevc/hevc-decode.wasm")
+    assert wasm.startswith(b"\0asm") and headers["Content-Type"] == "application/wasm"
+    assert "wasm-unsafe-eval" not in headers["Content-Security-Policy"]
     stream = f"/api/file/{FILM}/{SOURCE}"
     call(stream, expected=401)
     login = {"username": "viewer", "password": PASSWORD}
