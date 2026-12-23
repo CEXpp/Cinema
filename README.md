@@ -13,6 +13,15 @@
 | 本机处理画面和声音 | 优先使用 WebCodecs，提供 HEVC 和 ProRes 解码扩展，尝试在设备上编码为 H.264 或 VP9。需要足够的算力，可能损失 HDR、色深和画质。4K 实时性取决于设备。 |
 | 原生客户端 | Android 手机和平板使用 [Findroid](https://github.com/jarnedemeulemeester/findroid)，硬解异常时可以切换到 mpv 并关闭硬件解码。iOS、iPadOS 和电视请按系统选择 [Jellyfin 客户端](https://jellyfin.org/downloads/clients/)。使用独立的原生客户端入口，网页里的解码器只在网页内运行。 |
 
+### 预加载和播放状态
+
+网页自动模式在支持的容器和编码组合上使用分段缓冲。能直接解码的音视频只在本机重新封装，默认保持原画和原始音轨。原文件直放模式由浏览器管理下载。原生客户端使用各自的缓冲策略。
+
+- 网页尽快起播，持续向前预载，目标为 5 分钟。根据实际读取速度、片源平均码率和播放倍速决定何时补充缓存。网速不足时提前补充，网速充裕时分批读取。持续吞吐低于播放需求时，缓存仍可能耗尽。
+- 播放设置显示最近约 5 秒的接收速率、文件平均码率和按播放倍速折算的剩余缓冲。预载时长包含待送入播放器的连续媒体片段，立即可播时长只计算浏览器已接收的连续播放区间。只在播放设置里显示统计信息。
+- 临时片段队列在常规桌面上以 576 MiB 为软上限，在识别出的手机和平板上为 64 MiB，在电视或资源较少的设备上为 32 MiB。省流量模式进一步收紧。每次按完整关键帧组判断，用量可多出一个片段。媒体缓冲、输入缓存和解码器另占内存。设备识别依赖浏览器提供的信息。进行本机视频转换时只提前处理约 10 至 24 秒，减少发热和耗电。
+- 缓存仅用于当前播放。退出或切换影片时释放。服务器不保存预载副本。
+
 本机处理需要 HTTPS 或回环地址、Media Source 或 Managed Media Source 和设备支持的编码器。服务器按范围传输原文件，不转换音视频或创建副本。拖动到未缓冲处需要重新读取。AVI 中的 MPEG-4 Part 2、MPEG-2 视频及 ALAC 音轨在 Chromium 上可能仍无法播放，建议使用支持相应格式的原生客户端。接口返回可直放只反映协商结果，设备端仍需具备实际的解码和输出能力。
 
 网页使用 [Mediabunny](https://github.com/Vanilagy/mediabunny) 与相关扩展、hevc.js 和 turbores。解码组件独立部署在本站，按需加载。包含 FFmpeg 组件的扩展附带 LGPL 许可和对应版本的构建说明，见 `/licenses/ffmpeg.txt`、`/licenses/ffmpeg-build.txt` 和 `/licenses/ffmpeg-build-{dts,truehd,aac-encoder}.txt`。可按构建说明替换独立的 Worker 并重新构建。其他许可见 `/licenses/mediabunny.txt`、`/licenses/hevc.txt`、`/licenses/hevc-plugin.txt` 和 `/licenses/turbores.txt`。
@@ -83,6 +92,8 @@ cargo run --locked -- serve
 
 - `python tests/native_profiles.py --port 8096` 在 Jellyfin 的回环端口模拟手机、平板、电视和受限 iPad 配置，检查播放协商、禁用转码、音轨及原片的首段和中段响应。
 - `python tests/device_playback.py --port 8080 --channel chrome` 使用 Python Playwright 和本机浏览器验证视频帧、中置测试音频率、暂停切轨、播放位置及本机画面转换。可换为 `msedge`。使用实际测试端口。
+
+预载策略单元测试可用 `node --experimental-strip-types tests/preload.mjs` 运行。浏览器测试使用 `tests/integration.py --binary target/debug/cinema --video <合成样片> --preview-port <端口>` 在连续两个本地端口分别提供 375 秒的 H.264 + E-AC-3 MKV 和 H.264 + AAC MP4，关键帧间隔 2 秒。设置临时的 `CINEMA_PREVIEW_PASSWORD` 后运行 `python tests/preload.py --port <第一个端口>`。可选 `--compact-port` 指向第三个测试服务，使用 360 秒、约 2.7 Mbps 的 H.264 + AAC MP4 验证小内存设备策略。
 
 ## 使用边界
 
