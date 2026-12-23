@@ -4,6 +4,8 @@ import {
   AudioSampleSink,
   AudioSampleSource,
   EncodedPacketSink,
+  EncodedAudioPacketSource,
+  EncodedPacket,
   EncodedVideoPacketSource,
   Input,
   MATROSKA,
@@ -24,6 +26,7 @@ import {
   type InputAudioTrack,
   type InputVideoTrack,
 } from 'mediabunny';
+import { SegmentQueue, clearWindow, deviceLimits, type PlaybackMeter } from './preload';
 type PictureMode = 'copy' | 'avc' | 'vp9';
 
 async function prepareAudio(track: InputAudioTrack) {
@@ -69,22 +72,6 @@ async function preparePicture(
   throw Error('video encoder unavailable');
 }
 
-function waitForUpdate(buffer: SourceBuffer, start: () => void) {
-  return new Promise<void>((resolve, reject) => {
-    const done = (event?: Event) => {
-      for (const type of ['updateend', 'error', 'abort']) buffer.removeEventListener(type, done);
-      if (event?.type === 'updateend') resolve();
-      else reject(new Error('media segment'));
-    };
-    for (const type of ['updateend', 'error', 'abort']) buffer.addEventListener(type, done);
-    try {
-      start();
-    } catch {
-      done();
-    }
-  });
-}
-
 function buffered(el: HTMLVideoElement, position: number) {
   for (let i = 0; i < el.buffered.length; i++) {
     if (el.buffered.start(i) <= position && el.buffered.end(i) > position) return true;
@@ -97,14 +84,16 @@ async function render(
   buffer: SourceBuffer,
   video: InputVideoTrack,
   audio: InputAudioTrack,
-  encoder: 'opus' | 'aac',
+  encoder: 'opus' | 'aac' | 'copy',
+  meter: PlaybackMeter,
+  fail: (error: unknown) => void,
   mode: PictureMode,
   origin: number,
   position: number,
   signal: AbortSignal,
 ) {
   const packets = new EncodedPacketSink(video);
-  const samples = new AudioSampleSink(audio);
+
   const key =
     (position > 0 ? await packets.getKeyPacket(position + origin) : null) ??
     (await packets.getFirstKeyPacket());
@@ -112,13 +101,15 @@ async function render(
   const codec = await video.getCodec();
   if (!key || (mode === 'copy' && !config) || !codec) throw Error('missing keyframe');
   signal.throwIfAborted();
-  if (buffer.buffered.length) {
-    await waitForUpdate(buffer, () => buffer.remove(0, Infinity));
-  }
+  await clearWindow(buffer);
   signal.throwIfAborted();
   const base = Math.max(0, key.timestamp);
   buffer.timestampOffset = Math.max(0, base - origin);
   const pending: Uint8Array[] = [];
+  let segmentStart = buffer.timestampOffset;
+  let lastVideoTime = segmentStart;
+  let emitted = false;
+  let queue: SegmentQueue;
   const emit = (bytes: Uint8Array) => {
     pending.push(bytes);
   };
@@ -128,8 +119,15 @@ async function render(
       minimumFragmentDuration: 1,
       onFtyp: emit,
       onMoov: emit,
-      onMoof: emit,
-      onMdat: emit,
+      onMoof: (data, _position, timestamp) => {
+        segmentStart = buffer.timestampOffset + timestamp;
+        emit(data);
+      },
+      onMdat: (data) => {
+        emit(data);
+        queue.push(segmentStart, lastVideoTime, pending.splice(0));
+        emitted = true;
+      },
     }),
     target: new NullTarget(),
   });
@@ -142,28 +140,30 @@ async function render(
           keyFrameInterval: 1,
           latencyMode: 'realtime',
         });
-  const sound = new AudioSampleSource({
-    codec: encoder,
-    bitrate: 192000,
-    transform: { numberOfChannels: 2, sampleRate: 48000 },
-  });
+  const audioCodec = await audio.getCodec();
+  if (!audioCodec) throw Error('missing sound format');
+  const audioConfig = encoder === 'copy' ? await audio.getDecoderConfig() : null;
+  if (encoder === 'copy' && !audioConfig) throw Error('audio config unavailable');
+  const sound =
+    encoder === 'copy'
+      ? new EncodedAudioPacketSource(audioCodec)
+      : new AudioSampleSource({
+          codec: encoder,
+          bitrate: 192000,
+          transform: { numberOfChannels: 2, sampleRate: 48000 },
+        });
   output.addVideoTrack(picture);
   output.addAudioTrack(sound);
-  const flush = async () => {
-    while (pending.length) {
-      signal.throwIfAborted();
-      const data = pending.shift()!;
-      if (buffer.buffered.length && buffer.buffered.start(0) < el.currentTime - 25) {
-        await waitForUpdate(buffer, () => buffer.remove(0, el.currentTime - 12));
-      }
-      signal.throwIfAborted();
-      await waitForUpdate(buffer, () => buffer.appendBuffer(data as Uint8Array<ArrayBuffer>));
-    }
-  };
+  const raw = encoder === 'copy' ? new EncodedPacketSink(audio) : null;
+  const decoded = raw
+    ? raw.packets((await raw.getPacket(base)) ?? undefined)
+    : new AudioSampleSink(audio).samples(base);
+  let firstAudio = true;
   // Some platform encoders accept only 8-bit 4:2:0 input. Normalize high-bit-depth and
   // 4:2:2 samples for compatibility output only. Never draw or modify copied video.
   let canvas: OffscreenCanvas | undefined;
-  const decoded = samples.samples(base);
+  signal.throwIfAborted();
+  queue = new SegmentQueue(el, buffer, meter, fail, mode !== 'copy');
   try {
     await output.start();
     let sample = await decoded.next();
@@ -175,21 +175,22 @@ async function render(
       for await (const packet of frames) {
         try {
           signal.throwIfAborted();
-          // Keep both sources near the playback clock, including while paused.
-          while (
-            packet.timestamp - origin >
-              Math.max(position, el.currentTime) + (mode === 'copy' ? 22 : 6) &&
-            buffered(el, el.currentTime)
-          ) {
-            await new Promise((resolve) => setTimeout(resolve, 160));
-            signal.throwIfAborted();
-          }
+          lastVideoTime = Math.max(lastVideoTime, packet.timestamp - origin);
           while (!sample.done && sample.value.timestamp <= packet.timestamp + 0.1) {
             signal.throwIfAborted();
             const frame = sample.value;
-            frame.setTimestamp(Math.max(0, frame.timestamp - base));
-            await sound.add(frame);
-            frame.close();
+            const timestamp = Math.max(0, frame.timestamp - base);
+            if (frame instanceof EncodedPacket && sound instanceof EncodedAudioPacketSource) {
+              await sound.add(
+                frame.clone({ timestamp }),
+                firstAudio ? { decoderConfig: audioConfig! } : undefined,
+              );
+              firstAudio = false;
+            } else if (!(frame instanceof EncodedPacket) && sound instanceof AudioSampleSource) {
+              frame.setTimestamp(timestamp);
+              await sound.add(frame);
+              frame.close();
+            }
             sample = await decoded.next();
           }
           if (sample.done && !audioClosed) {
@@ -219,18 +220,22 @@ async function render(
               first ? { decoderConfig: config! } : undefined,
             );
           first = false;
-          await flush();
+          if (emitted) {
+            emitted = false;
+            await queue.throttle(signal);
+          }
         } finally {
           if (packet instanceof VideoSample) packet.close();
         }
       }
     } finally {
-      if (!sample.done) sample.value.close();
+      if (!sample.done && !(sample.value instanceof EncodedPacket)) sample.value.close();
     }
     signal.throwIfAborted();
     await output.finalize();
-    await flush();
+    await queue.drain(signal);
   } finally {
+    await queue.close();
     await decoded.return();
     if (output.state === 'started') await output.cancel();
   }
@@ -243,6 +248,8 @@ export function playLocal(
   start: number,
   length: number,
   forceVideo: boolean,
+  passthrough: boolean,
+  meter: PlaybackMeter,
   onMode: (mode: PictureMode) => void,
   onError: (error: unknown) => void,
 ) {
@@ -253,13 +260,15 @@ export function playLocal(
   if (!window.MediaSource) el.disableRemotePlayback = true;
   const mse = new engine();
   const src = URL.createObjectURL(mse);
+  const source = new UrlSource(url, {
+    maxCacheSize: deviceLimits().inputCache,
+    parallelism: 2,
+    getRetryDelay: (n) => (n < 3 ? 0.5 * (n + 1) : null),
+  });
+  source.on('read', ({ start, end }) => meter.receive(end - start));
   const input = new Input({
     formats: [MATROSKA, MP4, WEBM, QTFF, MPEG_TS],
-    source: new UrlSource(url, {
-      maxCacheSize: 64 * 1024 * 1024,
-      parallelism: 2,
-      getRetryDelay: (n) => (n < 2 ? 0.5 : null),
-    }),
+    source,
   });
   let disposed = false;
   let current: AbortController | undefined;
@@ -275,26 +284,32 @@ export function playLocal(
     const video = await input.getPrimaryVideoTrack();
     const audio = (await input.getAudioTracks())[track];
     if (!video || !audio) throw Error('track unavailable');
-    await prepareAudio(audio);
+    if (!passthrough) await prepareAudio(audio);
     const origin = Math.max(0, await video.getFirstTimestamp());
     const declared = await input.getDurationFromMetadata();
     const duration = declared && Number.isFinite(declared) && declared > 0 ? declared : length;
     const mime = (v: string, a: string) => 'video/mp4; codecs="' + v + ', ' + a + '"';
     const options = { numberOfChannels: 2, sampleRate: 48000, bitrate: 192000 };
-    const canOpus = await canEncodeAudio('opus', options);
+    const direct = passthrough ? await audio.getCodecParameterString() : null;
+    if (passthrough && !direct) throw Error('native audio required');
+    const canOpus = !direct && (await canEncodeAudio('opus', options));
     const accepts = (v: string) =>
-      (canOpus && engine.isTypeSupported(mime(v, 'opus'))) ||
-      engine.isTypeSupported(mime(v, 'mp4a.40.2'));
+      direct
+        ? engine.isTypeSupported(mime(v, direct))
+        : (canOpus && engine.isTypeSupported(mime(v, 'opus'))) ||
+          engine.isTypeSupported(mime(v, 'mp4a.40.2'));
+    if (passthrough && !accepts((await video.getCodecParameterString()) ?? ''))
+      throw Error('original file required');
     const { mode, description } = await preparePicture(video, forceVideo, accepts);
     const opus = canOpus && engine.isTypeSupported(mime(description, 'opus'));
-    if (!opus && !(await canEncodeAudio('aac', options))) {
+    if (!direct && !opus && !(await canEncodeAudio('aac', options))) {
       Reflect.set(globalThis, Symbol.for('@mediabunny/aac-encoder:workerUrl'), '/assets/aac.worker.js');
       (await import('@mediabunny/aac-encoder')).registerAacEncoder();
       if (!(await canEncodeAudio('aac', options))) throw Error('audio encoder unavailable');
     }
     if (disposed) return;
     onMode(mode);
-    const buffer = mse.addSourceBuffer(mime(description, opus ? 'opus' : 'mp4a.40.2'));
+    const buffer = mse.addSourceBuffer(mime(description, direct || (opus ? 'opus' : 'mp4a.40.2')));
     if (duration > 0) mse.duration = duration;
     const begin = (target: number) => {
       current?.abort();
@@ -307,7 +322,14 @@ export function playLocal(
             buffer,
             video,
             audio,
-            opus ? 'opus' : 'aac',
+            direct ? 'copy' : opus ? 'opus' : 'aac',
+            meter,
+            (err) => {
+              if (!controller.signal.aborted) {
+                controller.abort();
+                failed(err);
+              }
+            },
             mode,
             origin,
             target,
@@ -327,10 +349,14 @@ export function playLocal(
       () => {
         const pos = el.currentTime;
         clearTimeout(pendingSeek);
-        if (!buffered(el, pos) && !(initial && Math.abs(pos - start) < 0.1)) {
+        if (
+          !buffered(el, pos) &&
+          !meter.queue?.covers(pos) &&
+          !(initial && Math.abs(pos - start) < 0.1)
+        ) {
           // Collapse repeated keyboard/slider seeks before requesting a new GOP.
           pendingSeek = window.setTimeout(() => {
-            if (!buffered(el, pos)) begin(pos);
+            if (!buffered(el, pos) && !meter.queue?.covers(pos)) begin(pos);
           }, 130);
         }
         initial = false;

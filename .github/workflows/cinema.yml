@@ -34,6 +34,7 @@ jobs:
           npm ci --ignore-scripts
           npm run build
           node --experimental-strip-types ../tests/subtitles.mjs
+          node --experimental-strip-types ../tests/preload.mjs
       - name: Check Rust
         run: |
           rustup toolchain install stable --profile minimal -c rustfmt -c clippy

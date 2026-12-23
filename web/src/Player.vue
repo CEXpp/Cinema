@@ -13,6 +13,7 @@ import {
   RotateCw,
 } from 'lucide-vue-next';
 import { defaultSpeed, skip, subsize, speeds, captions } from './preferences';
+import { PlaybackMeter, TARGET, ahead } from './preload';
 import { decodeText, toVtt } from './subtitles';
 import { api, clock, size, title, type Playback } from './api';
 const props = defineProps<{ playback: Playback }>();
@@ -67,8 +68,50 @@ const local = computed(() => {
     /^prores/i.test(source.value.codec)
   );
 });
+// Preserve the original audio and video when both codecs can be passed through.
+// Explicit original-file mode and unsupported devices stay browser-managed.
+const original = ref(false);
+const managed = computed(
+  () =>
+    local.value ||
+    (output.value === 'auto' &&
+      !original.value &&
+      !!window.MediaSource &&
+      /^(h264|hevc|vp9|av1)$/i.test(source.value.codec) &&
+      /^(mp4|m4v|mov|mkv|webm)(,|$)/i.test(source.value.container) &&
+      /^(aac|opus|eac3|ac3|mp3|flac)$/i.test(soundtrack.value?.codec || '')),
+);
+const bitrate = computed(() =>
+  source.value.size && item.duration > 0 ? (source.value.size * 8) / item.duration / 1e6 : 0,
+);
+let meter: PlaybackMeter | undefined;
+const metrics = ref({ speed: 0, ready: 0, total: 0, limited: false, waiting: false });
+function updateStats() {
+  const el = video.value;
+  if (!el || (!settings.value && !buffering.value)) return;
+  const ready = ahead(el.buffered, el.currentTime);
+  metrics.value = {
+    speed: meter?.speed() ?? 0,
+    ready,
+    total: Math.min(TARGET, meter?.seconds(el) ?? ready),
+    limited: !!meter?.queue?.limited,
+    waiting: meter?.waiting() ?? false,
+  };
+}
+watch(settings, updateStats);
+const waitLabel = computed(() =>
+  !managed.value
+    ? '正在缓冲…'
+    : metrics.value.waiting
+      ? '正在读取原片…'
+      : converted.value
+        ? '正在本机处理画面…'
+        : local.value
+          ? '正在准备音轨…'
+          : '正在准备播放…',
+);
 const engineKey = computed(() =>
-  [source.value.id, local.value, trackIndex.value, processVideo.value].join('/'),
+  [source.value.id, managed.value, local.value, trackIndex.value, processVideo.value].join('/'),
 );
 const modeLabel = computed(() =>
   !local.value ? '原画直放' : converted.value ? '本机处理画面和声音' : '原画 · 本机立体声',
@@ -77,9 +120,12 @@ const localIssue = ref('');
 const buffering = ref(false);
 let waitTimer = 0;
 function waitForMedia() {
-  if (!local.value || buffering.value) return;
+  if (buffering.value) return;
   clearTimeout(waitTimer);
-  waitTimer = window.setTimeout(() => (buffering.value = true), 500);
+  waitTimer = window.setTimeout(() => {
+    buffering.value = true;
+    updateStats();
+  }, 900);
 }
 function ready() {
   clearTimeout(waitTimer);
@@ -155,7 +201,20 @@ watch(
   async (v, _, onCleanup) => {
     ready();
     converted.value = false;
-    if (!v || !local.value) return;
+    meter = undefined;
+    if (!v || !managed.value) {
+      updateStats();
+      return;
+    }
+    const session = (meter = new PlaybackMeter(bitrate.value));
+    const direct = !local.value;
+    const fail = (err: unknown) => {
+      if (canceled || v !== video.value) return;
+      if (direct) {
+        rememberPosition();
+        original.value = true;
+      } else localFailed(err);
+    };
     waitForMedia();
     let canceled = false;
     onCleanup(() => {
@@ -173,16 +232,19 @@ watch(
           startAt,
           item.duration,
           processVideo.value,
+          direct,
+          session,
           (mode) => (converted.value = mode !== 'copy'),
-          localFailed,
+          fail,
         );
     } catch (err) {
-      if (!canceled) localFailed(err);
+      fail(err);
     }
   },
   { flush: 'post' },
 );
 function setOutput(value: OutputMode) {
+  original.value = false;
   retryVideo.value = false;
   attempted.clear();
   rememberPosition();
@@ -259,6 +321,11 @@ function paused() {
   notify('progress');
 }
 function failed() {
+  if (managed.value && !local.value) {
+    rememberPosition();
+    original.value = true;
+    return;
+  }
   if (local.value) {
     if (
       output.value === 'auto' &&
@@ -477,6 +544,7 @@ async function switchSource(n: number) {
   output.value = 'auto';
   localIssue.value = '';
   initialized = false;
+  original.value = false;
   retryVideo.value = false;
   attempted.clear();
   resume = true;
@@ -501,7 +569,9 @@ async function exit() {
   await Promise.race([done, new Promise((r) => setTimeout(r, 4000))]);
   close('exit');
 }
+let statsTimer = 0;
 onMounted(() => {
+  statsTimer = window.setInterval(updateStats, 750);
   root.value?.showModal();
   root.value?.focus();
   window.addEventListener('keydown', key);
@@ -515,6 +585,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   ready();
   clearInterval(timer);
+  clearInterval(statsTimer);
   clearTimeout(hide);
   generation++;
   window.removeEventListener('keydown', key);
@@ -542,7 +613,7 @@ onBeforeUnmount(() => {
       <video
         :key="engineKey"
         ref="video"
-        :src="local ? undefined : file"
+        :src="managed ? undefined : file"
         playsinline
         preload="auto"
         @loadedmetadata="setup"
@@ -585,7 +656,7 @@ onBeforeUnmount(() => {
       <p v-if="problem || localIssue || msg" class="video-error" role="alert">
         {{ problem || localIssue || msg }}
       </p>
-      <p v-else-if="buffering && local && !settings" class="media-wait" role="status">正在缓冲音视频…</p>
+      <p v-else-if="buffering && !settings" class="media-wait" role="status">{{ waitLabel }}</p>
       <button
         v-if="!playing && !problem && !settings && !buffering"
         class="center-play"
@@ -607,6 +678,28 @@ onBeforeUnmount(() => {
             · {{ soundtrack.codec.toUpperCase() }} {{ soundtrack.channels === 6 ? '5.1' : '' }}</template
           >
         </p>
+        <section class="stream-stats" aria-label="播放状态">
+          <dl>
+            <div>
+              <dt>接收网速</dt>
+              <dd>{{ managed ? metrics.speed.toFixed(1) : '—' }}<small v-if="managed"> Mbps</small></dd>
+            </div>
+            <div>
+              <dt>平均码率</dt>
+              <dd>{{ bitrate ? bitrate.toFixed(1) : '—' }}<small v-if="bitrate"> Mbps</small></dd>
+            </div>
+            <div>
+              <dt>剩余缓冲</dt>
+              <dd>{{ clock(metrics.total / speed) }}</dd>
+            </div>
+          </dl>
+          <progress v-if="managed" :max="TARGET" :value="metrics.total" aria-label="预载进度"></progress>
+          <span v-if="managed"
+            >已预载 {{ clock(metrics.total) }} · 可立即播放 {{ clock(metrics.ready)
+            }}{{ metrics.limited ? ' · 设备保护' : ' · 目标 05:00' }}</span
+          >
+          <span v-else>浏览器管理缓冲，未提供实时网速</span>
+        </section>
         <label v-if="tracks.length || local || localIssue"
           >声音输出
           <select
@@ -757,6 +850,51 @@ onBeforeUnmount(() => {
   </dialog>
 </template>
 <style scoped>
+.stream-stats {
+  border-block: 1px solid #ffffff18;
+  padding: 12px 0;
+  color: #bdc8cd;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.stream-stats dl {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  margin: 0;
+  gap: 6px;
+}
+.stream-stats dd {
+  margin: 4px 0 0;
+  font-size: 15px;
+  color: white;
+  white-space: nowrap;
+}
+.stream-stats small {
+  font-size: 11px;
+  color: #c5d1d4;
+}
+.stream-stats progress {
+  display: block;
+  width: 100%;
+  height: 4px;
+  accent-color: #aed9e9;
+  margin: 10px 0 6px;
+  border: 0;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.stream-stats progress::-webkit-progress-bar {
+  background: #ffffff21;
+}
+.stream-stats progress::-webkit-progress-value {
+  background: #aed9e9;
+}
+.stream-stats span {
+  display: block;
+  margin-top: 6px;
+  line-height: 1.5;
+}
+
 .media-wait {
   position: absolute;
   left: 50%;
