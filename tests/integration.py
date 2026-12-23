@@ -176,6 +176,11 @@ def test(origin, worker):
     call(stream, expected=401)
     login = {"username": "viewer", "password": PASSWORD}
     call("/api/session", login, 403, Origin="https://example.org")
+    call("/api/session", login, 403, Origin="http://localhost.example.org:8081")
+    call("/api/session", login, 403, Origin="http://localhost:8083")
+    call("/api/session", login, Origin="http://localhost:8081")
+    call("/api/session")
+    call("/api/session", expected=204, method="DELETE", Origin="http://localhost:8082")
     call("/api/session", {**login, "password": ""}, 401)
     call("/api/session", login)
     call("/api/session")
@@ -314,6 +319,7 @@ if __name__ == "__main__":
         (root / "incoming").mkdir()
         (root / "library/Movies/Test/test.srt").write_text("1\n00:00:01,000 --> 00:00:12,000\n字幕测试\n", encoding="utf-8")
         config = dict(CINEMA_LISTEN=addr, CINEMA_ORIGIN=origin,
+                      CINEMA_EXTRA_ORIGINS="http://localhost:8081, http://localhost:8082" if not args.preview_port else "",
                       CINEMA_JELLYFIN_URL=f"http://127.0.0.1:{library.server_port}")
         child = None
         if args.image:

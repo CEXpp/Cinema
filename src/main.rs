@@ -25,6 +25,7 @@ use uuid::Uuid;
 mod downloads;
 mod family;
 mod media;
+mod origins;
 mod trash;
 
 type App = Arc<Server>;
@@ -49,7 +50,7 @@ impl From<reqwest::Error> for Fault {
 struct Server {
     client: Client,
     base: String,
-    origin: String,
+    origins: origins::TrustedOrigins,
     sessions: Mutex<HashMap<String, User>>,
     playing: Mutex<HashMap<(String, String), Instant>>,
     attempts: Mutex<Vec<Instant>>,
@@ -203,11 +204,7 @@ async fn sign_in(State(s): State<App>, Json(payload): Json<Login>) -> Result<Res
     } else {
         "cinema_session"
     };
-    let secure = if s.origin.starts_with("https://") {
-        "; Secure"
-    } else {
-        ""
-    };
+    let secure = if s.origins.secure() { "; Secure" } else { "" };
     Ok((
         [(
             header::SET_COOKIE,
@@ -268,13 +265,7 @@ async fn files(req: Request) -> Response {
     }
 }
 async fn guard(State(s): State<App>, req: Request, next: Next) -> Response {
-    if !matches!(*req.method(), Method::GET | Method::HEAD)
-        && req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            != Some(s.origin.as_str())
-    {
+    if !matches!(*req.method(), Method::GET | Method::HEAD) && !s.origins.allows(req.headers()) {
         return DENIED.into_response();
     }
     // Decoder code stays in dedicated, fixed, same-origin workers. Only the
@@ -408,24 +399,18 @@ async fn main() -> anyhow::Result<()> {
         return downloads::worker().await;
     }
     let origin = env::var("CINEMA_ORIGIN").unwrap_or_else(|_| format!("http://{listen}"));
-    let url = reqwest::Url::parse(&origin)?;
-    anyhow::ensure!(
-        url.origin().ascii_serialization() == origin
-            && (url.scheme() == "https"
-                || matches!(url.host_str(), Some("localhost" | "127.0.0.1"))),
-        "CINEMA_ORIGIN must be an HTTPS origin or localhost"
-    );
+    let extra = env::var("CINEMA_EXTRA_ORIGINS").unwrap_or_default();
     let media = PathBuf::from(
         env::var("CINEMA_MEDIA_ROOT").unwrap_or_else(|_| "/srv/cinema/family".into()),
     );
     let private = env::var("CINEMA_PRIVATE").as_deref() == Ok("true");
+    let origins = origins::TrustedOrigins::new(&origin, &extra, private)?;
     if private {
         anyhow::ensure!(
             env::var_os("CINEMA_STATE_DIR").is_none()
                 && env::var_os("CINEMA_TRANSFER_SOCKET").is_none()
                 && env::var_os("CINEMA_JELLYFIN_URL").is_some()
-                && media == std::path::Path::new("/srv/cinema/vault")
-                && origin == "http://127.0.0.1:18920",
+                && media == std::path::Path::new("/srv/cinema/vault"),
             "private deployment requires isolated mounts, a separate upstream and loopback"
         );
     }
@@ -436,7 +421,7 @@ async fn main() -> anyhow::Result<()> {
             .read_timeout(Duration::from_secs(45))
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
-        origin,
+        origins,
         base: env::var("CINEMA_JELLYFIN_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8096".into())
             .trim_end_matches('/')

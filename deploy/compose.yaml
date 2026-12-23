@@ -25,6 +25,7 @@ services:
     environment:
       CINEMA_LISTEN: "0.0.0.0:8080"
       CINEMA_ORIGIN: "https://${CINEMA_HOST:?Set CINEMA_HOST in .env}:8920"
+      CINEMA_EXTRA_ORIGINS: "${CINEMA_EXTRA_ORIGINS:-}"
       CINEMA_JELLYFIN_URL: "http://jellyfin:8096"
       CINEMA_MEDIA_ROOT: /srv/cinema/family
       CINEMA_STATE_DIR: /var/lib/cinema/family

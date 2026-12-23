@@ -28,6 +28,18 @@ install -d -m 0700 "$root/tls"
 
 下载目录和片库必须位于同一文件系统，支持 Linux 的无覆盖重命名。下载进程只挂载暂存目录和通信目录，Jellyfin 只读挂载家庭片库。保护 `state` 目录，SQLite 中的未完成任务可能包含种子元数据。
 
+### 家庭影院的多个访问域名
+
+网页通过反向代理或 CDN 使用其他地址时，在服务器的 `.env` 设置 `CINEMA_EXTRA_ORIGINS`。例如：
+
+```dotenv
+CINEMA_EXTRA_ORIGINS=https://cinema.example.com,https://www.cinema.example.com
+```
+
+保留原有的 `CINEMA_ORIGIN`。额外来源使用相同协议，按浏览器发送的协议、主机名和端口精确匹配，省略默认端口，不带路径、尾斜杠或通配符。HTTP 仅限本机调试。反向代理应保留浏览器的 Origin。此设置不会让不同域名共享登录 Cookie，也不适用于独立片库。
+
+更新已有部署时，确认 `compose.yaml` 已将变量传给 `cinema`，再使用已验证的新镜像重建该服务。留空时只接受主来源。
+
 ### 自动申请及续期证书
 
 若没有自备证书，将 `compose.https.yaml` 复制为 `compose.override.yaml`，保留 `caddy/Automatic`，并创建空的 tls 目录。先完成下述 Jellyfin 初始化，再启动网关。将域名解析到服务器并绑定可达的地址，开放 TCP 80 用于 HTTP-01 与重定向，TCP 8920 用于网页。Caddy 在命名卷内保存证书并自动续期。访问时填写完整网址和 8920 端口。首次注册证书前请确认接受证书机构协议。
