@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import {TARGET, limits, refillAt, ahead, PlaybackMeter} from '../web/src/preload.ts';
+import {TARGET, limits, refillAt, ahead, PlaybackMeter, megabytesPerSecond} from '../web/src/preload.ts';
 
 assert.equal(TARGET, 300);
+assert.equal(megabytesPerSecond(11), 1.375);
+assert.equal(megabytesPerSecond(8, 2), 2);
+assert.equal(megabytesPerSecond(6.4, 1.25), 1);
+assert.equal(megabytesPerSecond(0), 0);
 const mb = 1024 * 1024;
 const policy = (ua, ram = 8, touch = 0, save = false) => limits(ua, ram, touch, save, 8);
 assert.equal(policy('desktop').bytes,576*mb);

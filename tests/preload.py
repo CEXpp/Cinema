@@ -45,6 +45,19 @@ def run(browser, port, codec, device=None):
     stats = page.locator(".stream-stats")
     assert stats.evaluate("s => s.scrollWidth <= s.clientWidth + 1")
     assert video.evaluate("v => v.currentSrc.startsWith('blob:')")
+    values = stats.locator("dd")
+    assert values.nth(0).inner_text().endswith("MB/s")
+    assert values.nth(2).inner_text().endswith("Mbps")
+    rate = page.get_by_label("播放速度")
+    for factor in ("1", "2", "1.25", "1"):
+        rate.select_option(factor)
+        assert stats.locator("dt").nth(1).inner_text() == f"{factor}× 预计所需"
+        required = values.nth(1).inner_text()
+        assert required.endswith("MB/s")
+        expected = float(values.nth(2).inner_text().split()[0]) * float(factor) / 8
+        # The displayed average is rounded to 0.1 Mbps, the estimate to 0.01 MB/s.
+        assert abs(float(required.split()[0]) - expected) < .018
+        assert video.evaluate("v => v.playbackRate") == float(factor)
     for _ in range(36):
         page.wait_for_timeout(850)
         if page.locator(".video-error").count():

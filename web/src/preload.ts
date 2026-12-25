@@ -3,6 +3,11 @@
 export const TARGET = 300;
 const MiB = 1024 * 1024;
 const SAMPLE_MS = 5000;
+// PlaybackMeter and the buffer policy work in decimal megabits per second.
+export function megabytesPerSecond(mbps: number, playbackRate = 1) {
+  return (mbps * playbackRate) / 8;
+}
+
 export function ahead(ranges: TimeRanges, at: number) {
   for (let i = 0; i < ranges.length; i++) {
     if (ranges.start(i) <= at + 0.04 && ranges.end(i) > at) return ranges.end(i) - at;

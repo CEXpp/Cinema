@@ -13,7 +13,7 @@ import {
   RotateCw,
 } from 'lucide-vue-next';
 import { defaultSpeed, skip, subsize, speeds, captions } from './preferences';
-import { PlaybackMeter, TARGET, ahead } from './preload';
+import { PlaybackMeter, TARGET, ahead, megabytesPerSecond } from './preload';
 import { decodeText, toVtt } from './subtitles';
 import { api, clock, size, title, type Playback } from './api';
 const props = defineProps<{ playback: Playback }>();
@@ -682,7 +682,17 @@ onBeforeUnmount(() => {
           <dl>
             <div>
               <dt>接收网速</dt>
-              <dd>{{ managed ? metrics.speed.toFixed(1) : '—' }}<small v-if="managed"> Mbps</small></dd>
+              <dd>
+                {{ managed ? megabytesPerSecond(metrics.speed).toFixed(2) : '—' }}
+                <small v-if="managed"> MB/s</small>
+              </dd>
+            </div>
+            <div>
+              <dt>{{ speed }}× 预计所需</dt>
+              <dd>
+                {{ bitrate ? megabytesPerSecond(bitrate, speed).toFixed(2) : '—' }}
+                <small v-if="bitrate"> MB/s</small>
+              </dd>
             </div>
             <div>
               <dt>平均码率</dt>
@@ -859,9 +869,9 @@ onBeforeUnmount(() => {
 }
 .stream-stats dl {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   margin: 0;
-  gap: 6px;
+  gap: 12px;
 }
 .stream-stats dd {
   margin: 4px 0 0;
