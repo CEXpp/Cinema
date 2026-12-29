@@ -185,6 +185,7 @@ def test(origin, worker):
     call("/api/session", login)
     call("/api/vault/jobs", expected=404)
     call("/api/vault/scenes", {}, 404)
+    call("/api/discovery/scenes", {}, 404)
     call("/api/session")
     assert json.loads(call("/api/genres")[0]) == ["短片"]
     members = json.loads(call("/api/family")[0])

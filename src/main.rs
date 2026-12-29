@@ -348,12 +348,25 @@ fn router(state: App) -> Router {
         .route("/api/studios", get(media::studios))
         .route("/api/password", post(family::password))
         .route("/api/scan", post(family::scan));
-    let routes = if state.discovery.is_some() && private {
+    let core = if state.discovery.is_some() {
+        let prefix = if private {
+            "/api/vault"
+        } else {
+            "/api/discovery"
+        };
+        let catalog = vault::routes().merge(downloads::discovery_preview());
         core.nest(
-            "/api/vault",
-            vault::routes().merge(downloads::vault_routes()),
+            prefix,
+            if private {
+                catalog.merge(downloads::vault_routes())
+            } else {
+                catalog
+            },
         )
-    } else if private {
+    } else {
+        core
+    };
+    let routes = if private {
         core
     } else {
         core.merge(family::routes())
@@ -426,12 +439,21 @@ async fn main() -> anyhow::Result<()> {
             "private deployment requires isolated mounts, a separate upstream and loopback"
         );
     }
-    let discovery = if private && env::var("CINEMA_VAULT_DISCOVERY").as_deref() == Ok("true") {
+    let switch = if private {
+        "CINEMA_VAULT_DISCOVERY"
+    } else {
+        "CINEMA_FAMILY_DISCOVERY"
+    };
+    let discovery = if env::var(switch).as_deref() == Ok("true") {
         Some(vault::Discovery::new()?)
     } else {
         None
     };
-    let jobs = downloads::Queue::open(&media, discovery.is_some())?;
+    let jobs = downloads::Queue::open(&media, private && discovery.is_some())?;
+    anyhow::ensure!(
+        discovery.is_none() || jobs.is_some(),
+        "discovery requires a configured download queue"
+    );
     let server = Arc::new(Server {
         client: Client::builder()
             .connect_timeout(Duration::from_secs(6))

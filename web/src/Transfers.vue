@@ -5,9 +5,11 @@ import { ListVideo } from 'lucide-vue-next';
 import Catalog from './Catalog.vue';
 import Discovery from './Discovery.vue';
 import VaultDiscovery from './VaultDiscovery.vue';
-const props = defineProps<{ admin: boolean; initial: string; vault?: boolean }>();
+const props = defineProps<{ admin: boolean; initial: string; discovery?: 'vault' | 'discovery' }>();
 function api<T>(path: string, body?: unknown) {
-  return request<T>(props.vault && path !== 'scan' ? 'vault/' + path : path, body);
+  // Each instance uses its own existing queue. Only discovery previews need a separate check.
+  if (props.discovery && path === 'preview') return request<T>(props.discovery + '/preview', body);
+  return request<T>(props.discovery === 'vault' && path !== 'scan' ? 'vault/' + path : path, body);
 }
 const emit = defineEmits<{ play: [id: string] }>();
 type Limits = { down: number; up: number; peers: number };
@@ -59,7 +61,7 @@ function select(source: string, name: string) {
     disk.value = plan.disk;
     preview.value = plan;
     title.value = [...name.replace(/[\\/:]/g, '-').replace(/^\.+/, '').trim()].slice(0, 60).join('');
-    if (props.vault) window.scrollTo(0, 0);
+    if (props.discovery) window.scrollTo(0, 0);
   });
 }
 type Disk = {
@@ -198,8 +200,8 @@ function command(j: Row, cmd: string) {
 <template>
   <section class="request" :class="{ wide: mode === 'online' && !preview }">
     <div class="heading">
-      <h2>{{ vault ? '发现' : '点片' }}</h2>
-      <div class="sources" v-if="!preview && !vault">
+      <h2>{{ discovery ? '发现' : '点片' }}</h2>
+      <div class="sources" v-if="!preview && !discovery">
         <button
           :aria-pressed="mode === 'online'"
           :disabled="busy"
@@ -244,7 +246,7 @@ function command(j: Row, cmd: string) {
         <ListVideo />下载记录{{ jobs.length ? ' · ' + jobs.length : '' }}
       </button>
     </div>
-    <VaultDiscovery v-if="vault" v-show="!preview" :locked="busy" :problem="error"
+    <VaultDiscovery v-if="discovery" :prefix="discovery" v-show="!preview" :locked="busy" :problem="error"
       @clear="reset" @select="select" />
     <Discovery
       v-else-if="mode === 'online'"
@@ -290,17 +292,17 @@ function command(j: Row, cmd: string) {
       </p>
     </form>
     <form v-if="preview && disk" @submit.prevent="action(confirm)" class="queue-row">
-      <p v-if="vault">仅下载下列文件。请核对是否为所选作品，下载期间会向其他节点上传分片。</p>
+      <p v-if="discovery">仅下载下列文件。请核对是否为所选作品，下载期间会向其他节点上传分片。</p>
       <p role="alert" v-else-if="mode === 'online'">
         实际大小与目录不符，尚未下载。请核对文件和大小后重新确认。
       </p>
       <h2>{{ size(preview.size) }} · {{ preview.files.length }} 个文件</h2>
-      <details :open="vault">
+      <details :open="!!discovery">
         <summary>文件清单</summary>
         <p v-for="[n, b] in preview.files" :key="n">{{ n }} · {{ size(b) }}</p>
       </details>
       <label>入库文件夹名称<input required v-model.trim="title" placeholder="影片名 (年份)" /></label>
-      <label v-if="!vault"
+      <label v-if="!discovery"
         >目标片库<select v-model="target">
           <option value="Movies">电影</option>
           <option value="Series">剧集</option>
@@ -308,11 +310,14 @@ function command(j: Row, cmd: string) {
       >
       <p v-if="preview.size > disk.available" role="alert">空间不足，请先手动清理磁盘。</p>
       <p v-else>预计全部下载完成后剩余 {{ size(disk.free - disk.reserved - preview.size) }}</p>
+      <p v-if="discovery === 'discovery'" class="shared-notice">
+        将存入家庭电影库，有该片库访问权限的家人也能看到和播放。
+      </p>
       <label class="agree"
         ><input type="checkbox" v-model="authorized" required />我有权下载、使用和分享这些文件</label
       >
       <button class="primary" :disabled="busy || !authorized || preview.size > disk.available">
-        确认下载
+        {{ discovery === 'discovery' ? '确认下载到家庭电影库' : '确认下载' }}
       </button>
       <button type="button" @click="reset" :disabled="busy">放弃预览</button>
     </form>
@@ -418,6 +423,10 @@ function command(j: Row, cmd: string) {
   </section>
 </template>
 <style scoped>
+.request .shared-notice {
+  color: #ffd49d;
+  margin: 10px 0;
+}
 .request.wide {
   max-width: 1780px;
 }

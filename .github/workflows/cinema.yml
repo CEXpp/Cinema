@@ -49,6 +49,7 @@ jobs:
         working-directory: deploy
         run: |
           docker compose --env-file .env.example config --quiet
+          docker compose --env-file .env.example -f compose.yaml -f compose.family-discovery.yaml config --quiet
           docker compose --env-file .env.example -f compose.yaml -f compose.setup.yaml config --quiet
           docker compose --env-file .env.example -f compose.yaml -f compose.clients.yaml config --quiet
           docker compose --env-file .env.example -f compose.yaml -f compose.https.yaml config --quiet

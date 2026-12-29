@@ -1241,6 +1241,11 @@ progress {
     display: none;
   }
 }
+@media (max-width: 600px) {
+  nav.extended button {
+    padding-inline: clamp(2px, (100vw - 285px) / 12, 13px);
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -74,6 +74,7 @@ const nextEpisodes = computed(() =>
   upcoming.value.filter((episode) => !resume.value.some((film) => film.id === episode.id)),
 );
 const inHistory = computed(() => tab.value === 'history');
+const isTransfer = computed(() => tab.value === 'transfer' || tab.value === 'discover');
 const isHome = computed(() => tab.value === 'home' && !query.value.trim());
 const currentTitle = computed(
   () =>
@@ -107,7 +108,7 @@ async function loadResume() {
   }
 }
 async function browse(more = false) {
-  if (!user.value || tab.value === 'transfer') return;
+  if (!user.value || isTransfer.value) return;
   const token = ++seq;
   loading.value = true;
   error.value = '';
@@ -166,7 +167,7 @@ watch([tab, query, genre, sort, watched, year, studio], () => {
   films.value = [];
   total.value = 0;
   error.value = '';
-  loading.value = tab.value !== 'transfer';
+  loading.value = !isTransfer.value;
   timer = window.setTimeout(() => browse(), query.value ? 240 : 0);
 });
 const onlineTerm = ref('');
@@ -448,7 +449,7 @@ function missing(e: Event) {
       <button class="icon" aria-label="搜索片库" title="搜索片库  /" @click="startSearch">
         <Search />
       </button>
-      <nav aria-label="主导航">
+      <nav aria-label="主导航" :class="{ extended: user.request && user.discover }">
         <button
           v-for="n in nav"
           :key="n.id"
@@ -458,16 +459,18 @@ function missing(e: Event) {
           {{ n.name }}
         </button>
         <button
-          v-if="user.private && user.discover"
-          :aria-current="tab === 'transfer' ? 'page' : undefined"
-          @click="go('transfer')"
-        >发现</button>
-        <button
           v-if="user.request"
           :aria-current="tab === 'transfer' ? 'page' : undefined"
           @click="go('transfer')"
         >
           点片
+        </button>
+        <button
+          v-if="user.discover"
+          :aria-current="tab === 'discover' ? 'page' : undefined"
+          @click="go('discover')"
+        >
+          发现
         </button>
       </nav>
       <button class="icon account" aria-label="账号设置" title="设置" @click="profile = true">
@@ -501,10 +504,10 @@ function missing(e: Event) {
         {{ error }}<button @click="browse()">重试</button>
       </div>
       <Transfers
-        v-if="tab === 'transfer' && (user.request || user.discover)"
+        v-if="(tab === 'transfer' && user.request) || (tab === 'discover' && user.discover)"
         :initial="onlineTerm"
         :admin="user.admin || !!user.discover"
-        :vault="user.private"
+        :discovery="tab === 'discover' ? (user.private ? 'vault' : 'discovery') : undefined"
         @play="openPlayback"
       />
       <template v-else-if="isHome">
@@ -640,7 +643,7 @@ function missing(e: Event) {
       </template>
       <div
         class="skeleton"
-        v-if="loading && !films.length && tab !== 'transfer'"
+        v-if="loading && !films.length && !isTransfer"
         role="status"
         aria-label="正在读取片库"
         :class="{ landscape: isHome }"

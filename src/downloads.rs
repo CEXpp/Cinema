@@ -219,6 +219,7 @@ async fn recv<T: DeserializeOwned, S: tokio::io::AsyncRead + Unpin>(
     Ok(serde_json::from_slice(&buf)?)
 }
 struct Preview {
+    discovery: bool,
     owner: String,
     created: Instant,
     plan: Plan,
@@ -425,10 +426,12 @@ pub async fn revoke(s: &Server, uid: &str) -> Result<()> {
     }
     Ok(())
 }
+pub fn discovery_preview() -> Router<App> {
+    Router::new().route("/preview", post(preview::<true>))
+}
 pub fn vault_routes() -> Router<App> {
     Router::new()
         .route("/jobs", get(list).post(confirm))
-        .route("/preview", post(preview))
         .route("/limits", post(save_limits))
         .route("/discard/{job}", post(discard))
         .route("/jobs/{job}/{action}", post(control))
@@ -437,7 +440,7 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/batch", post(batch::accept))
         .route("/api/jobs", get(list).post(confirm))
-        .route("/api/preview", post(preview))
+        .route("/api/preview", post(preview::<false>))
         .route("/api/limits", post(save_limits))
         .route("/api/requesters/{uid}", post(grant))
         .route("/api/discard/{job}", post(discard))
@@ -533,9 +536,16 @@ async fn inspect_source(q: &Queue, source: String) -> Result<Plan> {
     p.check().map_err(|_| INVALID)?;
     Ok(p)
 }
-async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -> Api {
-    let (user, _) = requester(&s, &h).await?;
-    if s.private
+async fn preview<const DISCOVERY: bool>(
+    State(s): State<App>,
+    h: HeaderMap,
+    Json(input): Json<Input>,
+) -> Api {
+    let (user, admin) = requester(&s, &h).await?;
+    if DISCOVERY && !admin {
+        return Err(DENIED);
+    }
+    if DISCOVERY
         && !input
             .source
             .strip_prefix("btih:")
@@ -548,10 +558,10 @@ async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -
     }
     let q = queue(&s)?;
     let p = inspect_source(q, input.source).await?;
-    if s.private && !single_video(&p) {
+    if DISCOVERY && !single_video(&p) {
         return Err(Fault(
             StatusCode::BAD_REQUEST,
-            "该资源包含多个视频，独立片库仅允许逐片确认。",
+            "该资源包含多个视频，发现页仅允许逐片确认。",
         ));
     }
     let mut st = q.store.lock().await;
@@ -565,6 +575,7 @@ async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -
     st.previews.insert(
         token,
         Preview {
+            discovery: DISCOVERY,
             owner: user.id,
             created: Instant::now(),
             plan: p,
@@ -648,11 +659,7 @@ fn single_video(p: &Plan) -> bool {
 async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>) -> Api {
     let (u, admin) = requester(&s, &h).await?;
     let q = queue(&s)?;
-    if !c.authorized
-        || (s.private && c.target != "Movies")
-        || !matches!(c.target.as_str(), "Movies" | "Series")
-        || !valid_name(&c.title)
-    {
+    if !c.authorized || !matches!(c.target.as_str(), "Movies" | "Series") || !valid_name(&c.title) {
         return Err(INVALID);
     }
     let mut st = q.store.lock().await;
@@ -661,6 +668,9 @@ async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>
         .get(&c.preview)
         .filter(|v| v.owner == u.id && v.created.elapsed().as_secs() < 600)
         .ok_or(STALE)?;
+    if prev.discovery && (!admin || c.target != "Movies") {
+        return Err(DENIED);
+    }
     let p = &prev.plan;
     let job = id();
     let run = id();

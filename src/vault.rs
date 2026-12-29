@@ -82,7 +82,7 @@ pub fn routes() -> Router<App> {
         .route("/search", post(sources::search))
 }
 async fn access<'a>(s: &'a Server, h: &HeaderMap) -> Result<&'a Discovery> {
-    let d = s.discovery.as_ref().filter(|_| s.private).ok_or(DENIED)?;
+    let d = s.discovery.as_ref().ok_or(DENIED)?;
     s.admin(h).await?;
     Ok(d)
 }

@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, ref } from 'vue';
 import { ArrowLeft, Clapperboard, ExternalLink, Search, X } from 'lucide-vue-next';
 import { api, clock, errorText, size } from './api';
 
-defineProps<{ locked: boolean; problem: string }>();
+const props = defineProps<{ locked: boolean; problem: string; prefix: 'vault' | 'discovery' }>();
 const emit = defineEmits<{ clear: []; select: [source: string, title: string] }>();
 type Person = { id: string; name: string };
 type Scene = {
@@ -18,7 +18,7 @@ const keywords = ref(''), hits = ref<Release[]>([]), unavailable = ref<string[]>
 const searched = ref(false), searching = ref(false);
 const modes = [['CREATED_AT','最近收录'], ['DATE','最新发布'], ['TRENDING','热门']];
 const host = (url: string) => new URL(url).hostname.replace(/^www\./, '');
-const poster = (s: Scene) => '/api/vault/cover/' + s.id;
+const poster = (s: Scene) => '/api/' + props.prefix + '/cover/' + s.id;
 const name = (s: Scene) => s.title || s.code || s.studio || '未命名作品';
 let query = '', scroll = 0;
 async function browse(more = false) {
@@ -31,7 +31,7 @@ async function browse(more = false) {
   }
   const next = more ? page.value + 1 : 1;
   try {
-    const data = await api<{ items: Scene[]; people: Person[]; total: number }>('vault/scenes', {
+    const data = await api<{ items: Scene[]; people: Person[]; total: number }>(props.prefix + '/scenes', {
       term: query, sort: sort.value, page: next, performer: creator.value?.id,
     });
     page.value = next;
@@ -69,7 +69,7 @@ async function search() {
   hits.value = []; unavailable.value = []; searched.value = false;
   error.value = ''; searching.value = true; emit('clear');
   try {
-    const data = await api<{ items: Release[]; unavailable: string[] }>('vault/search', { term: keywords.value });
+    const data = await api<{ items: Release[]; unavailable: string[] }>(props.prefix + '/search', { term: keywords.value });
     hits.value = data.items; unavailable.value = data.unavailable; searched.value = true;
   } catch (e) { error.value = errorText(e); }
   finally { searching.value = false; }
@@ -91,7 +91,7 @@ const ranked = computed(() => hits.value.map(r => ({...r, label:match(r.title)})
 onMounted(() => browse());
 </script>
 <template>
-  <section class="vault" aria-label="独立发现">
+  <section class="vault" aria-label="发现">
     <div class="tools" v-if="!scene">
       <div class="switch">
         <button :disabled="searching || locked" :aria-pressed="!direct" @click="change()">FansDB 选片</button>

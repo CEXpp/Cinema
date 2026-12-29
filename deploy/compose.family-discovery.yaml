@@ -1,0 +1,11 @@
+# Optional family override. The family server uses its own queue and media root.
+services:
+  cinema:
+    environment:
+      CINEMA_FAMILY_DISCOVERY: "true"
+    volumes:
+      - type: bind
+        source: /opt/cinema/secrets/fansdb.key
+        target: /run/secrets/fansdb.key
+        read_only: true
+        bind: {create_host_path: false}
