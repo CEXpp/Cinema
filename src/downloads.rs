@@ -245,19 +245,33 @@ impl Queue {
         self.store.lock().await.db.execute("UPDATE jobs SET hash=id,state='removed' WHERE target='Movies' AND title=?1 AND state IN ('imported','archived')",[title])?;
         Ok(())
     }
-    pub fn open(media: &FsPath) -> anyhow::Result<Option<Self>> {
-        let Some(state) = env::var_os("CINEMA_STATE_DIR") else {
-            return Ok(None);
+    pub fn open(media: &FsPath, vault: bool) -> anyhow::Result<Option<Self>> {
+        let (state, socket) = if vault {
+            (
+                PathBuf::from("/var/lib/cinema/vault"),
+                String::from("/run/vault/transfer.sock"),
+            )
+        } else {
+            let Some(state) = env::var_os("CINEMA_STATE_DIR") else {
+                return Ok(None);
+            };
+            (PathBuf::from(state), env::var("CINEMA_TRANSFER_SOCKET")?)
         };
-        let socket = env::var("CINEMA_TRANSFER_SOCKET")?;
         let reserve = env::var("CINEMA_RESERVE_GIB")
             .unwrap_or_else(|_| "10".into())
             .parse::<u64>()?
             .checked_mul(1 << 30)
             .context("reserve")?;
+        let root = if vault {
+            media.join("library/Downloads")
+        } else {
+            media.to_path_buf()
+        };
+        let media = &root;
         let base = media.join("incoming").canonicalize()?;
+        ensure!(!vault || base == media.join("incoming"));
         ensure!(base.metadata()?.dev() == media.join("library").metadata()?.dev());
-        let db = Connection::open(PathBuf::from(state).join("jobs.sqlite"))?;
+        let db = Connection::open(state.join("jobs.sqlite"))?;
         db.execute_batch("BEGIN IMMEDIATE;
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, hash TEXT UNIQUE, title TEXT, target TEXT, size INTEGER, plan TEXT, state TEXT, run TEXT);
     UPDATE jobs SET state='paused' WHERE state IN ('running','queued','stopping');
@@ -351,7 +365,7 @@ pub async fn allowed(s: &Server, info: &Value) -> Result<bool> {
     if info["Policy"]["IsAdministrator"] == true {
         return Ok(true);
     }
-    if !eligible(info) {
+    if s.private || !eligible(info) {
         return Ok(false);
     }
     let uid = key(info["Id"].as_str().ok_or(UPSTREAM)?)?;
@@ -411,6 +425,14 @@ pub async fn revoke(s: &Server, uid: &str) -> Result<()> {
     }
     Ok(())
 }
+pub fn vault_routes() -> Router<App> {
+    Router::new()
+        .route("/jobs", get(list).post(confirm))
+        .route("/preview", post(preview))
+        .route("/limits", post(save_limits))
+        .route("/discard/{job}", post(discard))
+        .route("/jobs/{job}/{action}", post(control))
+}
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/batch", post(batch::accept))
@@ -443,8 +465,10 @@ async fn list(State(s): State<App>, h: HeaderMap) -> Api {
                 && matches!(target.as_str(), "Movies" | "Series")
                 && file.split('/').all(valid_name)
             {
-                let folder = s
-                    .media
+                let folder = q
+                    .base
+                    .parent()
+                    .ok_or(TRANSFER)?
                     .join("library")
                     .join(&target)
                     .join(library::relative(&target, &title));
@@ -511,11 +535,25 @@ async fn inspect_source(q: &Queue, source: String) -> Result<Plan> {
 }
 async fn preview(State(s): State<App>, h: HeaderMap, Json(input): Json<Input>) -> Api {
     let (user, _) = requester(&s, &h).await?;
+    if s.private
+        && !input
+            .source
+            .strip_prefix("btih:")
+            .is_some_and(vault::valid_hash)
+    {
+        return Err(INVALID);
+    }
     if input.source.starts_with("ia-") || input.source.starts_with("discard:") {
         return Err(INVALID);
     }
     let q = queue(&s)?;
     let p = inspect_source(q, input.source).await?;
+    if s.private && !single_video(&p) {
+        return Err(Fault(
+            StatusCode::BAD_REQUEST,
+            "该资源包含多个视频，独立片库仅允许逐片确认。",
+        ));
+    }
     let mut st = q.store.lock().await;
     st.previews
         .retain(|_, v| v.created.elapsed().as_secs() < 600 && v.owner != user.id);
@@ -590,10 +628,31 @@ fn enqueue(st: &mut Store, s: &App, entry: (String, String, User)) {
     st.pending.push_back(entry);
     tokio::spawn(execute(s.clone()));
 }
+fn single_video(p: &Plan) -> bool {
+    p.media_only()
+        .files
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "srt" | "ass" | "ssa" | "vtt"
+            )
+        })
+        .count()
+        == 1
+}
 async fn confirm(State(s): State<App>, h: HeaderMap, Json(c): Json<Confirmation>) -> Api {
     let (u, admin) = requester(&s, &h).await?;
     let q = queue(&s)?;
-    if !c.authorized || !matches!(c.target.as_str(), "Movies" | "Series") || !valid_name(&c.title) {
+    if !c.authorized
+        || (s.private && c.target != "Movies")
+        || !matches!(c.target.as_str(), "Movies" | "Series")
+        || !valid_name(&c.title)
+    {
         return Err(INVALID);
     }
     let mut st = q.store.lock().await;
@@ -820,6 +879,21 @@ async fn execute(s: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vault_rejects_video_bundles() {
+        let mut p = Plan {
+            files: vec![
+                ("film.mp4".into(), 1),
+                ("film.srt".into(), 2),
+                ("art.jpg".into(), 3),
+            ],
+            hash: String::new(),
+            raw: String::new(),
+        };
+        assert!(single_video(&p));
+        p.files.push(("extra.MKV".into(), 4));
+        assert!(!single_video(&p));
+    }
     #[test]
     fn check_paths_and_sizes() {
         let mut p = Plan {

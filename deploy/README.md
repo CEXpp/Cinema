@@ -79,7 +79,7 @@ docker compose -f compose.yaml -f compose.clients.yaml up -d --wait
 
 ## 独立片库
 
-私人内容必须使用另一套账号、媒体路径、Jellyfin 配置、缓存和网络。此处的 Compose 文件单独部署，不能与家庭配置合并。独立实例使用本机回环端口 18920，仅通过 SSH 转发使用。独立媒体服务只有内部网络，默认关闭在线内容查找，未接入任何家庭入口。独立网页不提供点片、下载管理、家庭账号或回收站接口。
+私人内容必须使用另一套账号、媒体路径、Jellyfin 配置、缓存和网络。此处的 Compose 文件单独部署，不能与家庭配置合并。独立实例使用本机回环端口 18920，仅通过禁用代理转发的 SSH 隧道使用。独立媒体服务只有内部网络，默认关闭在线内容查找，未接入任何家庭入口。默认不提供点片、下载管理、家庭账号或回收站接口。
 
 ```sh
 install -d -m 0700 /opt/cinema-vault /srv/cinema/vault
@@ -94,6 +94,29 @@ docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(
 使用 SSH 将本机临时端口转到上一步得到的容器内部地址的 8096 端口。在独立 Jellyfin 的初始化页面创建专用强密码，关闭音视频转码与重封装，隐藏账号。配置电影目录 `/srv/cinema/vault/library`，关闭所有联网元数据源，使用同目录海报、NFO、分类和标签。完成后关闭临时转发。在该目录执行 `docker compose up -d --wait`，然后通过 `ssh -N -L 127.0.0.1:18920:127.0.0.1:18920 user@host` 打开 [独立片库](http://127.0.0.1:18920)。确认独立账号和片库正常后，可在主机创建 `/opt/cinema-vault/.managed` 空文件，随家庭版本更新与回退独立网页。首次启用前请确认待回退镜像也支持独立模式。
 
 库内按编号搜索使用影片标题。可用 `python3 vault_index.py /srv/cinema/vault/library` 预览可识别文件数。加上 `--write --category "自定义分类" --tag "标签"` 才在同目录生成 NFO。脚本识别字母加数字的文件名，如 ABC_001，保留已有元数据并跳过链接。建议按子目录处理，确认 NFO 和海报可由组 10101 读取，再扫描媒体库。独立实例的配置和内容应单独加密备份。
+
+### 可选的独立发现页面
+
+仅在独立实例配置。先检查没有同名目录或其他覆盖文件，并使用包含发现功能的已验证镜像。将 FansDB API Key 经本机直连 SSH 标准输入写入服务器 `/opt/cinema-vault/secrets/fansdb.key`，父目录权限 0700，文件属主 10101:10101、权限 0400。不要放入环境变量、日志、镜像或仓库。以下从受信的 deploy 目录运行。
+
+```sh
+v=/srv/cinema/vault
+install -d -m 0750 -o 10101 -g 10101 "$v/downloads" "$v/downloads/library" "$v/downloads/library/Movies" "$v/library/Downloads" "$v/library/Downloads/library"
+install -d -m 0770 -o 10102 -g 10101 "$v/downloads/incoming" "$v/ipc"
+install -d -m 0700 -o 10101 -g 10101 "$v/state"
+install -m 0600 cinema-vault-isolation.nft /etc/cinema-vault-isolation.nft
+install -m 0644 cinema-vault-isolation.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now cinema-vault-isolation.service
+install -m 0600 compose.discovery.yaml /opt/cinema-vault/compose.override.yaml
+cd /opt/cinema-vault
+docker compose config --quiet
+docker compose up -d --wait
+```
+
+启用自动更新时同时更新主机上的 `cinema-release`，确保独立下载进程与网页同步升级。保留原片库只读挂载。独立下载进程仅可访问暂存目录和独立套接字。已完成的影片通过单独的只读挂载出现在 Jellyfin 的 `library/Downloads/library/Movies`。只有独立管理员登录后可访问「发现」和独立任务记录。停用时先暂停任务、停掉 vault-transfer，移走覆盖文件并按原配置重建 vault 和 vault-media，保留下载目录、状态和凭据备份。
+
+选片通过 FansDB 查询，海报从本站代理读取。点击「查找资源」时才将可编辑的关键词发送到 Knaben 和 Sukebei。免费索引只提供候选，原站可能收费，做种数和标题不能证明可用性或授权。预览会查询公共种子元数据和 DHT，只接受单视频公开 BT v1。逐项核对文件、共享授权和空间后确认，下载时会上传分片。不会自动购买、订阅或抓取平台登录凭据。
 
 ## 账号权限
 

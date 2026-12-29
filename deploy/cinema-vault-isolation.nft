@@ -1,0 +1,14 @@
+# Scoped to the dedicated transfer bridge. No changes to other tables.
+table inet cinema_vault_guard
+flush table inet cinema_vault_guard
+table inet cinema_vault_guard {
+  chain guard_host {
+    type filter hook input priority -2; policy accept;
+    iifname "br-cinvault" counter drop
+  }
+  chain guard_forward {
+    type filter hook forward priority -2; policy accept;
+    iifname "br-cinvault" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter drop
+    iifname "br-cinvault" meta nfproto ipv6 counter drop
+  }
+}

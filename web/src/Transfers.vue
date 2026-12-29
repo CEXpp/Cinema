@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
-import { api, errorText, size, clock } from './api';
+import { api as request, errorText, size, clock } from './api';
 import { ListVideo } from 'lucide-vue-next';
 import Catalog from './Catalog.vue';
 import Discovery from './Discovery.vue';
-defineProps<{ admin: boolean; initial: string }>();
+import VaultDiscovery from './VaultDiscovery.vue';
+const props = defineProps<{ admin: boolean; initial: string; vault?: boolean }>();
+function api<T>(path: string, body?: unknown) {
+  return request<T>(props.vault && path !== 'scan' ? 'vault/' + path : path, body);
+}
 const emit = defineEmits<{ play: [id: string] }>();
 type Limits = { down: number; up: number; peers: number };
 const limits = ref<Limits>();
@@ -54,7 +58,8 @@ function select(source: string, name: string) {
     const plan = await api<Plan>('preview', { source });
     disk.value = plan.disk;
     preview.value = plan;
-    title.value = name.replace(/[\\/:]/g, '-').slice(0, 80);
+    title.value = [...name.replace(/[\\/:]/g, '-').replace(/^\.+/, '').trim()].slice(0, 60).join('');
+    if (props.vault) window.scrollTo(0, 0);
   });
 }
 type Disk = {
@@ -193,8 +198,8 @@ function command(j: Row, cmd: string) {
 <template>
   <section class="request" :class="{ wide: mode === 'online' && !preview }">
     <div class="heading">
-      <h2>点片</h2>
-      <div class="sources" v-if="!preview">
+      <h2>{{ vault ? '发现' : '点片' }}</h2>
+      <div class="sources" v-if="!preview && !vault">
         <button
           :aria-pressed="mode === 'online'"
           :disabled="busy"
@@ -239,8 +244,10 @@ function command(j: Row, cmd: string) {
         <ListVideo />下载记录{{ jobs.length ? ' · ' + jobs.length : '' }}
       </button>
     </div>
+    <VaultDiscovery v-if="vault" v-show="!preview" :locked="busy" :problem="error"
+      @clear="reset" @select="select" />
     <Discovery
-      v-if="mode === 'online'"
+      v-else-if="mode === 'online'"
       v-show="!preview"
       :initial="initial"
       :available="disk?.available"
@@ -283,16 +290,17 @@ function command(j: Row, cmd: string) {
       </p>
     </form>
     <form v-if="preview && disk" @submit.prevent="action(confirm)" class="queue-row">
-      <p role="alert" v-if="mode === 'online'">
+      <p v-if="vault">仅下载下列文件。请核对是否为所选作品，下载期间会向其他节点上传分片。</p>
+      <p role="alert" v-else-if="mode === 'online'">
         实际大小与目录不符，尚未下载。请核对文件和大小后重新确认。
       </p>
       <h2>{{ size(preview.size) }} · {{ preview.files.length }} 个文件</h2>
-      <details>
+      <details :open="vault">
         <summary>文件清单</summary>
         <p v-for="[n, b] in preview.files" :key="n">{{ n }} · {{ size(b) }}</p>
       </details>
       <label>入库文件夹名称<input required v-model.trim="title" placeholder="影片名 (年份)" /></label>
-      <label
+      <label v-if="!vault"
         >目标片库<select v-model="target">
           <option value="Movies">电影</option>
           <option value="Series">剧集</option>

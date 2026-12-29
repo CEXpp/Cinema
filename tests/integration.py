@@ -183,6 +183,8 @@ def test(origin, worker):
     call("/api/session", expected=204, method="DELETE", Origin="http://localhost:8082")
     call("/api/session", {**login, "password": ""}, 401)
     call("/api/session", login)
+    call("/api/vault/jobs", expected=404)
+    call("/api/vault/scenes", {}, 404)
     call("/api/session")
     assert json.loads(call("/api/genres")[0]) == ["短片"]
     members = json.loads(call("/api/family")[0])

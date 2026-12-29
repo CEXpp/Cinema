@@ -27,6 +27,7 @@ mod family;
 mod media;
 mod origins;
 mod trash;
+mod vault;
 
 type App = Arc<Server>;
 type Result<T> = std::result::Result<T, Fault>;
@@ -56,6 +57,7 @@ struct Server {
     attempts: Mutex<Vec<Instant>>,
     media: PathBuf,
     private: bool,
+    discovery: Option<vault::Discovery>,
     jobs: Option<downloads::Queue>,
     removals: Mutex<HashMap<String, trash::Ticket>>,
     recycle: Mutex<()>,
@@ -192,7 +194,7 @@ async fn sign_in(State(s): State<App>, Json(payload): Json<Login>) -> Result<Res
         expires: Instant::now() + Duration::from_secs(43200),
     };
     let sid = id();
-    let out = json!({"name":u.name,"private":s.private,"request":downloads::allowed(&s,&data["User"]).await?,"admin":data["User"]["Policy"]["IsAdministrator"]==true && s.jobs.is_some()});
+    let out = session_info(&s, &u, &data["User"]).await?;
     let mut sessions = s.sessions.lock().await;
     sessions.retain(|_, u| u.expires > Instant::now());
     if sessions.len() >= 256 {
@@ -214,12 +216,17 @@ async fn sign_in(State(s): State<App>, Json(payload): Json<Login>) -> Result<Res
     )
         .into_response())
 }
+async fn session_info(s: &Server, u: &User, info: &Value) -> Result<Value> {
+    let admin = info["Policy"]["IsAdministrator"] == true;
+    Ok(json!({"name":u.name,"private":s.private,
+        "request":!s.private && downloads::allowed(s,info).await?,
+        "admin": !s.private && admin && s.jobs.is_some(),
+        "discover": admin && s.discovery.is_some()}))
+}
 async fn me(State(s): State<App>, h: HeaderMap) -> Api {
     let u = s.user(&h).await?;
     let info = s.verify(&u).await?;
-    Ok(Json(
-        json!({"name":u.name,"private":s.private,"request":downloads::allowed(&s,&info).await?,"admin":info["Policy"]["IsAdministrator"]==true && s.jobs.is_some()}),
-    ))
+    Ok(Json(session_info(&s, &u, &info).await?))
 }
 async fn sign_out(State(s): State<App>, h: HeaderMap) -> impl IntoResponse {
     let old = {
@@ -341,7 +348,12 @@ fn router(state: App) -> Router {
         .route("/api/studios", get(media::studios))
         .route("/api/password", post(family::password))
         .route("/api/scan", post(family::scan));
-    let routes = if private {
+    let routes = if state.discovery.is_some() && private {
+        core.nest(
+            "/api/vault",
+            vault::routes().merge(downloads::vault_routes()),
+        )
+    } else if private {
         core
     } else {
         core.merge(family::routes())
@@ -414,7 +426,12 @@ async fn main() -> anyhow::Result<()> {
             "private deployment requires isolated mounts, a separate upstream and loopback"
         );
     }
-    let jobs = downloads::Queue::open(&media)?;
+    let discovery = if private && env::var("CINEMA_VAULT_DISCOVERY").as_deref() == Ok("true") {
+        Some(vault::Discovery::new()?)
+    } else {
+        None
+    };
+    let jobs = downloads::Queue::open(&media, discovery.is_some())?;
     let server = Arc::new(Server {
         client: Client::builder()
             .connect_timeout(Duration::from_secs(6))
@@ -433,6 +450,7 @@ async fn main() -> anyhow::Result<()> {
         playing: Mutex::default(),
         media,
         private,
+        discovery,
         jobs,
     });
     let listener = tokio::net::TcpListener::bind(listen).await?;

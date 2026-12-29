@@ -1,0 +1,68 @@
+# Optional override for compose.private.yaml only. Install as compose.override.yaml.
+name: cinema-vault
+services:
+  vault:
+    environment:
+      CINEMA_VAULT_DISCOVERY: "true"
+      CINEMA_RESERVE_GIB: "${CINEMA_RESERVE_GIB:-10}"
+    volumes:
+      - type: bind
+        source: /opt/cinema-vault/secrets/fansdb.key
+        target: /run/secrets/fansdb.key
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/cinema/vault/downloads
+        target: /srv/cinema/vault/library/Downloads
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/cinema/vault/state
+        target: /var/lib/cinema/vault
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/cinema/vault/ipc
+        target: /run/vault
+        bind: {create_host_path: false}
+  vault-media:
+    volumes:
+      - type: bind
+        source: /srv/cinema/vault/downloads/library
+        target: /srv/cinema/vault/library/Downloads/library
+        read_only: true
+        bind: {create_host_path: false}
+  vault-transfer:
+    image: "${CINEMA_IMAGE:-cinema:local}"
+    pull_policy: never
+    init: true
+    user: "10102:10101"
+    command: ["transfer"]
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=32m
+    stop_grace_period: 45s
+    environment:
+      HOME: /tmp
+      CINEMA_INCOMING: /incoming
+      CINEMA_TRANSFER_SOCKET: /run/vault/transfer.sock
+    volumes:
+      - type: bind
+        source: /srv/cinema/vault/downloads/incoming
+        target: /incoming
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/cinema/vault/ipc
+        target: /run/vault
+        bind: {create_host_path: false}
+    networks: [vault_out]
+    healthcheck:
+      test: ["CMD", "cinema", "health"]
+      interval: 10s
+      timeout: 4s
+      retries: 4
+networks:
+  vault_out:
+    driver_opts:
+      com.docker.network.bridge.name: br-cinvault

@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep Cinema vault transfers off host and private networks
+Before=docker.service
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/cinema-vault-isolation.nft
+
+[Install]
+WantedBy=multi-user.target

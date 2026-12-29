@@ -458,6 +458,11 @@ function missing(e: Event) {
           {{ n.name }}
         </button>
         <button
+          v-if="user.private && user.discover"
+          :aria-current="tab === 'transfer' ? 'page' : undefined"
+          @click="go('transfer')"
+        >发现</button>
+        <button
           v-if="user.request"
           :aria-current="tab === 'transfer' ? 'page' : undefined"
           @click="go('transfer')"
@@ -496,9 +501,10 @@ function missing(e: Event) {
         {{ error }}<button @click="browse()">重试</button>
       </div>
       <Transfers
-        v-if="tab === 'transfer' && user.request"
+        v-if="tab === 'transfer' && (user.request || user.discover)"
         :initial="onlineTerm"
-        :admin="user.admin"
+        :admin="user.admin || !!user.discover"
+        :vault="user.private"
         @play="openPlayback"
       />
       <template v-else-if="isHome">

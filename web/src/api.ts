@@ -1,4 +1,4 @@
-export type User = { name: string; private: boolean; request: boolean; admin: boolean };
+export type User = { name: string; private: boolean; request: boolean; admin: boolean; discover?: boolean };
 export type Film = {
   id: string;
   title: string;
